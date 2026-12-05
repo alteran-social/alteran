@@ -15,6 +15,7 @@ import {
   type SpaceAccessOptions,
   type SpaceAccessTarget,
   canAccessSpace,
+  canDeleteAnyCollectionInSpace,
 } from '../auth-scope';
 import { AuthRequired, Forbidden, InvalidToken, XRPCError } from '../errors';
 import {
@@ -292,21 +293,10 @@ async function authenticateAccountPrincipal(
   throw new InvalidToken(`Unsupported authorization scheme: ${scheme}`);
 }
 
-export function assertSpacePermission(
+function throwDeniedSpaceAccess(
   principal: SpaceAccountPrincipal,
-  spaceReference: SpaceRef | SpaceRefString,
-  operation: SpaceAccessOperation,
   options?: SpaceAccessOptions,
-): void {
-  const parsedSpace = normalizeSpaceRef(spaceReference);
-  const allowed = canAccessSpace(
-    principal.access,
-    spaceTargetFromRef(parsedSpace),
-    operation,
-    options,
-  );
-  if (allowed) return;
-
+): never {
   if (principal.access.accountStatus === 'deleted') {
     throw new Forbidden('Account not found');
   }
@@ -324,6 +314,35 @@ export function assertSpacePermission(
     throw new XRPCError('ScopeMissingError', 'Missing required scope', 403);
   }
   throw new InvalidToken('Credential does not permit this space operation');
+}
+
+export function assertSpacePermission(
+  principal: SpaceAccountPrincipal,
+  spaceReference: SpaceRef | SpaceRefString,
+  operation: SpaceAccessOperation,
+  options?: SpaceAccessOptions,
+): void {
+  const parsedSpace = normalizeSpaceRef(spaceReference);
+  const allowed = canAccessSpace(
+    principal.access,
+    spaceTargetFromRef(parsedSpace),
+    operation,
+    options,
+  );
+  if (allowed) return;
+  throwDeniedSpaceAccess(principal, options);
+}
+
+export function assertClearEmptySpacePermission(
+  principal: SpaceAccountPrincipal,
+  spaceReference: SpaceRef | SpaceRefString,
+): void {
+  const target = spaceTargetFromRef(normalizeSpaceRef(spaceReference));
+  const allowed =
+    canAccessSpace(principal.access, target, { action: 'read_self' }) ||
+    canDeleteAnyCollectionInSpace(principal.access, target);
+  if (allowed) return;
+  throwDeniedSpaceAccess(principal);
 }
 
 export function assertSpaceAuthority(

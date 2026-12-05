@@ -258,9 +258,15 @@ export class SpaceConflictError extends XRPCError {
   }
 }
 
+function withPrivateErrorHeaders(response: Response): Response {
+  response.headers.set('Cache-Control', 'private, no-store');
+  response.headers.set('Vary', 'Authorization');
+  return response;
+}
+
 export function spaceErrorResponse(error: unknown, requestId?: string): Response {
   if (error instanceof AuthTokenExpiredError) {
-    return expiredToken(error.message);
+    return withPrivateErrorHeaders(expiredToken(error.message));
   }
   if (error instanceof ResourceAuthError) {
     if (error.code === 'use_dpop_nonce') {
@@ -275,22 +281,28 @@ export function spaceErrorResponse(error: unknown, requestId?: string): Response
       if (requestId) {
         headers.set('X-Request-ID', requestId);
       }
-      return new Response(
-        JSON.stringify({
-          error: 'use_dpop_nonce',
-          error_description: error.message,
-        }),
-        { status: 401, headers },
+      return withPrivateErrorHeaders(
+        new Response(
+          JSON.stringify({
+            error: 'use_dpop_nonce',
+            error_description: error.message,
+          }),
+          { status: 401, headers },
+        ),
       );
     }
     if (error.code === 'expired_token') {
-      return expiredToken(error.message);
+      return withPrivateErrorHeaders(expiredToken(error.message));
     }
-    return new XRPCError('InvalidToken', error.message, 401).toResponse(requestId);
+    return withPrivateErrorHeaders(
+      new XRPCError('InvalidToken', error.message, 401).toResponse(requestId),
+    );
   }
   if (error instanceof XRPCError) {
-    return error.toResponse(requestId);
+    return withPrivateErrorHeaders(error.toResponse(requestId));
   }
   logger.error('space_unhandled_error', error, requestId ? { requestId } : undefined);
-  return new InternalServerError('Internal server error').toResponse(requestId);
+  return withPrivateErrorHeaders(
+    new InternalServerError('Internal server error').toResponse(requestId),
+  );
 }

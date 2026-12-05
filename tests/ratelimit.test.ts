@@ -69,4 +69,33 @@ describe('D1 rate limiter buckets, defaults, and pruning', () => {
     ).first<{ count: number }>();
     expect(activeCount?.count).toBe(2);
   });
+
+  it('sets Cache-Control: private, no-store and Vary: Authorization on space and oauth_par 429 and 503 responses', async () => {
+    const environment = await makeEnv();
+    const request = new Request('https://pds.example/xrpc/com.atproto.space.createRecord', {
+      headers: { 'cf-connecting-ip': '203.0.113.10' },
+    });
+    const brokenEnvironment = {
+      ...environment,
+      ALTERAN_DB: {
+        ...environment.ALTERAN_DB,
+        prepare: () => {
+          throw new Error('simulated D1 outage');
+        },
+        batch: () => Promise.reject(new Error('simulated D1 outage')),
+      },
+    } as typeof environment;
+
+    for (const bucket of ['space_writes', 'space_notify', 'space_authorize', 'oauth_par'] as const) {
+      const limited = await checkRate(environment, request, bucket, { limit: 0 });
+      expect(limited?.status).toBe(429);
+      expect(limited?.headers.get('cache-control')).toBe('private, no-store');
+      expect(limited?.headers.get('vary')).toBe('Authorization');
+
+      const unavailable = await checkRate(brokenEnvironment, request, bucket, { failClosed: true });
+      expect(unavailable?.status).toBe(503);
+      expect(unavailable?.headers.get('cache-control')).toBe('private, no-store');
+      expect(unavailable?.headers.get('vary')).toBe('Authorization');
+    }
+  });
 });

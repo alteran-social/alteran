@@ -48,11 +48,16 @@ The integration always sets `build.serverEntry` to alteran's packaged worker so 
 
 ```ts
 // src/_worker.ts in your Astro project
-import { createPdsFetchHandler, Sequencer } from '@alteran-social/astro/worker';
+import {
+  createPdsFetchHandler,
+  createPdsScheduledHandler,
+  Sequencer,
+} from '@alteran-social/astro/worker';
 
 const fetch = createPdsFetchHandler();
+const scheduled = createPdsScheduledHandler();
 
-export default { fetch };
+export default { fetch, scheduled };
 
 // Re-export Sequencer so Wrangler can bind the Durable Object namespace
 export { Sequencer };
@@ -60,6 +65,18 @@ export { Sequencer };
 // Export any additional Durable Objects after this line
 export { MyDurableObject } from './worker/my-durable-object';
 ```
+
+To reliably deliver ATProto Spaces notification retries and run periodic maintenance/GC (pruning expired revocations, nonces, abandoned import staging, tombstoned R2 blobs, and >72h empty space repos / removed writers), configure a 1-minute Cloudflare Cron Trigger in your `wrangler.jsonc`:
+
+```jsonc
+{
+  "triggers": {
+    "crons": ["* * * * *"]
+  }
+}
+```
+
+When the retry queues are idle, `scheduled()` performs a single indexed read and zero D1 writes. If an Astro host project omits the Cron Trigger, the fetch handler also runs a throttled 5-minute per-isolate opportunistic drain via `ctx.waitUntil()`.
 
 Helpers like `onRequest`, `seed`, and `validateConfigOrThrow` are also exported from `@alteran-social/astro/worker` if you need to build more advanced wrappers (for example, to add request instrumentation before delegating to the PDS handler).
 

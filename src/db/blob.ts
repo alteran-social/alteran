@@ -27,6 +27,8 @@ export type PutBlobOptions = {
   readonly publicEligible?: boolean;
 };
 
+export type MarkBlobPublicEligibleOptions = { readonly preserveSpaceOnlyPrivate?: boolean };
+
 export type PurgeTombstonedBlobsOptions = {
   readonly limit?: number;
   readonly gracePeriodMs?: number;
@@ -141,8 +143,16 @@ export async function markBlobPublicEligible(
   did: string,
   cid: string,
   mime?: string,
+  options: MarkBlobPublicEligibleOptions = {},
 ): Promise<void> {
-  await promoteBlobPublicStatement(environment, did, cid, mime ?? null).run();
+  await promoteBlobPublicStatement(
+    environment,
+    did,
+    cid,
+    mime ?? null,
+    undefined,
+    options.preserveSpaceOnlyPrivate === true,
+  ).run();
 }
 
 export async function getRecordBlobKeys(
@@ -393,25 +403,24 @@ function promoteBlobPublicStatement(
   cid: string,
   mime: string | null,
   uploadedAt?: number,
+  preserveSpaceOnlyPrivate = false,
 ) {
   // Reconcile stored MIME on 0 -> 1 public promotion (or when unreferenced by
   // any public record) so duplicate uploads of unsniffable private space blobs
   // attach cleanly to public records without acting as a MIME oracle.
   const uploadedClause = uploadedAt !== undefined ? ', uploaded_at = ?' : '';
+  const publicEligibleSql = preserveSpaceOnlyPrivate
+    ? 'CASE WHEN EXISTS (SELECT 1 FROM space_record_blob sb WHERE sb.did = blob.did AND sb.blob_cid = blob.cid) AND NOT EXISTS (SELECT 1 FROM blob_usage u WHERE u.did = blob.did AND u.cid = blob.cid) THEN 0 ELSE 1 END'
+    : '1';
   const bindings: Array<string | number | null> = [mime, mime];
   if (uploadedAt !== undefined) bindings.push(uploadedAt);
   bindings.push(did, cid);
   return environment.ALTERAN_DB.prepare(
     `UPDATE blob
-     SET public_eligible = 1,
+     SET public_eligible = ${publicEligibleSql},
          mime = CASE
            WHEN ? IS NOT NULL
-             AND (
-               public_eligible = 0
-               OR NOT EXISTS (
-                 SELECT 1 FROM blob_usage u WHERE u.did = blob.did AND u.key = blob.key
-               )
-             )
+             AND (public_eligible = 0 OR NOT EXISTS (SELECT 1 FROM blob_usage u WHERE u.did = blob.did AND u.key = blob.key))
            THEN ?
            ELSE mime
          END${uploadedClause}

@@ -20,6 +20,13 @@ const DEFAULT_FAIL_CLOSED_BUCKETS: ReadonlySet<RateLimitBucket> = new Set([
   'space_notify',
 ]);
 
+const PRIVATE_NO_STORE_BUCKETS: ReadonlySet<RateLimitBucket> = new Set([
+  'space_writes',
+  'space_notify',
+  'space_authorize',
+  'oauth_par',
+]);
+
 export type RateLimitOptions = {
   readonly key?: string;
   readonly cost?: number;
@@ -83,7 +90,7 @@ export async function checkRate(
          WHERE bucket = ? AND key = ? AND window_start = ? AND count + ? <= ?`,
       ).bind(cost, bucket, rateLimitKey, windowStart, cost, limit),
     ]);
-    if (changedRows(results[1]) !== 1) return rateLimited();
+    if (changedRows(results[1]) !== 1) return rateLimited(bucket);
 
     return null;
   } catch (error) {
@@ -92,7 +99,7 @@ export async function checkRate(
       failClosed: shouldFailClosed,
     });
     if (shouldFailClosed) {
-      return rateLimiterUnavailable();
+      return rateLimiterUnavailable(bucket);
     }
     return null;
   }
@@ -117,14 +124,25 @@ function changedRows(result: unknown): number {
   return typeof changes === 'number' ? changes : 0;
 }
 
-function rateLimited(): Response {
+function rateLimitResponseHeaders(bucket: RateLimitBucket): Record<string, string> {
+  if (!PRIVATE_NO_STORE_BUCKETS.has(bucket)) {
+    return { 'Content-Type': 'application/json' };
+  }
+  return {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'private, no-store',
+    Vary: 'Authorization',
+  };
+}
+
+function rateLimited(bucket: RateLimitBucket): Response {
   return new Response(JSON.stringify({ error: 'RateLimited' }), {
     status: 429,
-    headers: { 'Content-Type': 'application/json' },
+    headers: rateLimitResponseHeaders(bucket),
   });
 }
 
-function rateLimiterUnavailable(): Response {
+function rateLimiterUnavailable(bucket: RateLimitBucket): Response {
   return new Response(
     JSON.stringify({
       error: 'ServiceUnavailable',
@@ -132,7 +150,7 @@ function rateLimiterUnavailable(): Response {
     }),
     {
       status: 503,
-      headers: { 'Content-Type': 'application/json' },
+      headers: rateLimitResponseHeaders(bucket),
     },
   );
 }

@@ -26,6 +26,7 @@ export type {
   BlobKeyRef,
   BlobRefMetadata,
   BlobRegistrationResult,
+  MarkBlobPublicEligibleOptions,
   PurgeTombstonedBlobsOptions,
   PutBlobOptions,
 } from './blob';

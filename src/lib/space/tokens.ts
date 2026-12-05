@@ -63,16 +63,23 @@ export type VerifiedSpaceCredential = {
   readonly exp: number;
 };
 
-async function resolveConfiguredDid(environment: Env): Promise<DidString> {
+async function resolveOptionalConfiguredDid(
+  environment: Env,
+): Promise<DidString | null> {
   const rawDid =
     (await resolveSecret(environment.PDS_DID)) ??
     (await getRuntimeString(environment, 'PDS_DID', '')) ??
     '';
   const trimmed = rawDid.trim();
-  if (!isValidDid(trimmed)) {
+  return isValidDid(trimmed) ? trimmed : null;
+}
+
+async function resolveConfiguredDid(environment: Env): Promise<DidString> {
+  const configured = await resolveOptionalConfiguredDid(environment);
+  if (configured === null) {
     throw new ServerMisconfigured('PDS_DID is not configured as a valid DID');
   }
-  return trimmed;
+  return configured;
 }
 
 function buildKeyResolver(
@@ -80,14 +87,34 @@ function buildKeyResolver(
   options: SpaceTokenVerificationOptions,
 ): (issuerDid: string, forceRefresh: boolean) => Promise<string> {
   return async (issuerDid: string, forceRefresh: boolean): Promise<string> => {
-    const resolved = options.resolveSigningKey
-      ? await options.resolveSigningKey(issuerDid, forceRefresh)
-      : await resolveAtprotoSigningKey(issuerDid, {
-          forceRefresh,
-          signal: options.signal,
-          environment,
-          fetchImplementation: options.fetchImplementation,
-        });
+    if (options.resolveSigningKey) {
+      const resolved = await options.resolveSigningKey(issuerDid, forceRefresh);
+      if (resolved === null) {
+        throw new SpaceTokenError(
+          `Could not resolve #atproto signing key for ${issuerDid}`,
+          'BadJwtIss',
+        );
+      }
+      return resolved;
+    }
+
+    // Resolve this PDS's own signing keypair locally when verifying self-issued
+    // delegation tokens and space credentials, avoiding PLC round-trips and
+    // self-origin SSRF blocks on did:web hosts.
+    const configuredDid = await resolveOptionalConfiguredDid(environment);
+    if (configuredDid !== null && issuerDid === configuredDid) {
+      const localKeypair = await loadSigningKeypair(environment);
+      if (localKeypair !== null) {
+        return localKeypair.did();
+      }
+    }
+
+    const resolved = await resolveAtprotoSigningKey(issuerDid, {
+      forceRefresh,
+      signal: options.signal,
+      environment,
+      fetchImplementation: options.fetchImplementation,
+    });
     if (resolved === null) {
       throw new SpaceTokenError(
         `Could not resolve #atproto signing key for ${issuerDid}`,

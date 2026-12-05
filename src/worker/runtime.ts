@@ -6,6 +6,7 @@ import { isLocalDebugAllowed } from '../lib/local-debug';
 import { resolveEnvSecrets } from '../lib/secrets';
 import { notifyRelaysIfNeeded } from '../lib/relay';
 import { normalizePdsRequestForAstro } from './normalize-request';
+import { maybeDrainSpaceNotificationsOpportunistically } from './scheduled';
 import type { Env } from '../env';
 import type {
   ExecutionContext,
@@ -79,9 +80,10 @@ export function createPdsFetchHandler(): PdsFetchHandler {
         pathname === '/xrpc/com.atproto.sync.subscribeRepos';
       if (!isRelayPath) {
         ctx.waitUntil(notifyRelaysIfNeeded(resolvedEnv as any, request.url));
+        maybeDrainSpaceNotificationsOpportunistically(resolvedEnv, ctx);
       }
     } catch (error) {
-      // Never block on relay notification
+      // Never block on relay notification or opportunistic retry draining
     }
 
     const url = new URL(request.url);

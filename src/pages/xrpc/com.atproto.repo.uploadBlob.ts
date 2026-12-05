@@ -119,8 +119,11 @@ export async function POST({ locals, request }: APIContext) {
     );
 
     // Only promote public_eligible (and reconcile MIME on 0 -> 1 or unreferenced
-    // blobs) once the R2 object is durably confirmed present.
-    await markBlobPublicEligible(env, did, identity.cid, contentType);
+    // blobs) once the R2 object is durably confirmed present. Keep freshly
+    // uploaded migrated space-only blobs private (public_eligible = 0).
+    await markBlobPublicEligible(env, did, identity.cid, contentType, {
+      preserveSpaceOnlyPrivate: registration.tag === 'registered',
+    });
 
     // Mirror upstream shape exactly; return the current upload's computed MIME
     // and size rather than echoing existing.mime so private space metadata is

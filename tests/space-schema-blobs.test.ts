@@ -443,4 +443,40 @@ describe('space schema, dual-table blob isolation, and tombstones', () => {
       RepoBlobNotFoundError,
     );
   });
+
+  it('keeps freshly uploaded blobs private when already linked in space_record_blob without public usage', async () => {
+    const environment = await makeEnv();
+    const bytes = new TextEncoder().encode('migrated-import-before-upload-bytes');
+    const blob = await rawBlob(bytes);
+    const key = await canonicalBlobKey(bytes);
+
+    await environment.ALTERAN_DB.prepare(
+      'INSERT INTO space_record_blob (did, blob_cid, record_uri, blob_key, space) VALUES (?, ?, ?, ?, ?)',
+    ).bind(environment.PDS_DID, blob.cid, SPACE_RECORD_URI, key, SPACE_URI).run();
+
+    const firstUpload = await uploadBytes(environment, bytes, 'image/png');
+    expect(firstUpload.status).toBe(200);
+    const firstRow = await environment.ALTERAN_DB.prepare(
+      'SELECT public_eligible FROM blob WHERE did = ? AND cid = ?',
+    ).bind(environment.PDS_DID, blob.cid).first<{ readonly public_eligible: number }>();
+    expect(firstRow?.public_eligible).toBe(0);
+
+    const blockedPublicWrite = await callRoute(CreateRecord, environment, {
+      repo: environment.PDS_DID,
+      collection: 'app.bsky.feed.post',
+      rkey: '3jzfcijpj2z3a',
+      record: postRecord('should stay private', {
+        embed: { $type: 'app.bsky.embed.images', images: [{ image: blob.object, alt: '' }] },
+      }),
+    });
+    expect(blockedPublicWrite.status).toBe(400);
+    expect((await json(blockedPublicWrite)).error).toBe('BlobNotFound');
+
+    const secondUpload = await uploadBytes(environment, bytes, 'image/png');
+    expect(secondUpload.status).toBe(200);
+    const promotedRow = await environment.ALTERAN_DB.prepare(
+      'SELECT public_eligible FROM blob WHERE did = ? AND cid = ?',
+    ).bind(environment.PDS_DID, blob.cid).first<{ readonly public_eligible: number }>();
+    expect(promotedRow?.public_eligible).toBe(1);
+  });
 });

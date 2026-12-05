@@ -292,6 +292,32 @@ export function canAccessSpace(
   });
 }
 
+export function canDeleteAnyCollectionInSpace(
+  access: AuthAccessContext,
+  target: SpaceAccessTarget,
+): boolean {
+  if (access.isSignupQueued || access.accountStatus === 'deleted') return false;
+  if (access.isTakendown || access.accountStatus === 'suspended') return false;
+  if (access.isAppPassword) return false;
+  if (access.isFullAccess) return true;
+  if (!access.isOAuth) return false;
+
+  const parts = oauthScopeParts(access.scope);
+  if (!parts) return false;
+  return parts.some((part) => {
+    const parsed = parseSpaceScope(part);
+    if (parsed === null || parsed.authority === 'self') return false;
+    if (parsed.spaceType !== '*' && parsed.spaceType !== target.spaceType) return false;
+    if (parsed.authority !== '*' && parsed.authority !== target.authority) return false;
+    if (parsed.skey !== '*' && parsed.skey !== target.skey) return false;
+    return (
+      parsed.action.includes('delete') &&
+      parsed.collection !== undefined &&
+      parsed.collection.length > 0
+    );
+  });
+}
+
 function oauthScopeParts(scope: unknown): string[] | null {
   if (typeof scope !== 'string') return null;
   const parts = scope.split(/\s+/).filter(Boolean);
