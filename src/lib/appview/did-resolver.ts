@@ -1,5 +1,10 @@
 import type { Env } from '../../env';
 import { InvalidProxyHeader, UpstreamProxyFailure } from '../errors';
+import {
+  buildDidDocumentFetchUrl,
+  resolveDidDocument as resolveSpaceDidDocument,
+} from '../space/did-resolution';
+import { isSafeExternalUrlWithPolicy } from '../space/safe-client';
 import type { ProxyTarget, ServiceConfig, ServiceId } from './types';
 
 type DidService = {
@@ -81,7 +86,7 @@ export function parseProxyHeader(header: string): { did: string; serviceId: stri
 }
 
 export async function resolveProxyTargetWithRegistry(
-  env: Env,
+  environment: Env,
   proxyHeader: string,
   registry: Record<ServiceId, ServiceConfig>,
 ): Promise<ProxyTarget> {
@@ -93,19 +98,22 @@ export async function resolveProxyTargetWithRegistry(
     return { did, url: known.url };
   }
 
-  const didDoc = await resolveDidDocument(env, did);
+  const didDoc = await resolveDidDocument(environment, did);
   const endpoint = getServiceEndpointFromDidDoc(didDoc, serviceId);
   if (!endpoint) {
     throw new InvalidProxyHeader('service id not found in DID document');
   }
+  if (!isSafeExternalUrlWithPolicy(endpoint, environment, { allowExampleTld: true })) {
+    throw new InvalidProxyHeader('service endpoint URL is not safe');
+  }
   return { did, url: endpoint };
 }
 
-async function resolveDidDocument(env: Env, did: string): Promise<DidDocument> {
+async function resolveDidDocument(environment: Env, did: string): Promise<DidDocument> {
   const existing = getCached(did);
   if (existing) return existing;
 
-  const loader = fetchDidDocument(env, did).catch((error) => {
+  const loader = fetchDidDocument(environment, did).catch((error) => {
     didDocumentCache.delete(did);
     throw error;
   });
@@ -114,63 +122,37 @@ async function resolveDidDocument(env: Env, did: string): Promise<DidDocument> {
   return loader;
 }
 
-async function fetchDidDocument(_env: Env, did: string): Promise<DidDocument> {
+async function fetchDidDocument(environment: Env, did: string): Promise<DidDocument> {
   if (fetchOverride) return fetchOverride(did);
 
-  let url: string;
-  if (did.startsWith('did:web:')) {
-    url = buildDidWebUrl(did);
-  } else if (did.startsWith('did:plc:')) {
-    url = `https://plc.directory/${did}`;
-  } else {
+  if (!did.startsWith('did:web:') && !did.startsWith('did:plc:')) {
     throw new InvalidProxyHeader('unsupported DID method');
   }
 
-  const response = await fetch(url, {
-    headers: {
-      accept: 'application/did+json, application/json;q=0.9',
-    },
-  });
+  const targetUrl = buildDidDocumentFetchUrl(did, environment);
+  if (targetUrl === null) {
+    throw new InvalidProxyHeader('invalid DID document URL');
+  }
 
-  if (!response.ok) {
+  const resolved = await resolveSpaceDidDocument(did, {
+    environment,
+    forceRefresh: true,
+  });
+  if (resolved === null) {
     throw new UpstreamProxyFailure('failed to resolve DID document');
   }
 
-  return parseDidDocument(await response.json());
-}
+  const services: DidService[] = Object.entries(resolved.services).map(
+    ([fragment, service]) => ({
+      id: `#${fragment}`,
+      serviceEndpoint: service.serviceEndpoint,
+    }),
+  );
 
-function parseDidDocument(value: unknown): DidDocument {
-  if (!value || typeof value !== 'object') {
-    throw new UpstreamProxyFailure('DID document is not an object');
-  }
-  const record = value as Record<string, unknown>;
-  if (typeof record.id !== 'string') {
-    throw new UpstreamProxyFailure('DID document missing id');
-  }
-  if (record.service !== undefined && !Array.isArray(record.service)) {
-    throw new UpstreamProxyFailure('DID document service field is not an array');
-  }
-  return record as DidDocument;
-}
-
-function buildDidWebUrl(did: string): string {
-  const suffix = did.slice('did:web:'.length);
-  const parts = suffix.split(':').map((segment) => {
-    try {
-      return decodeURIComponent(segment);
-    } catch {
-      throw new InvalidProxyHeader('invalid did:web encoding');
-    }
-  });
-
-  const host = parts.shift();
-  if (!host) throw new InvalidProxyHeader('invalid did:web value');
-
-  if (parts.length === 0) {
-    return `https://${host}/.well-known/did.json`;
-  }
-
-  return `https://${host}/${parts.join('/')}/did.json`;
+  return {
+    id: resolved.id,
+    service: services,
+  };
 }
 
 function getServiceEndpointFromDidDoc(didDoc: DidDocument, serviceId: string): string | null {
@@ -200,10 +182,10 @@ function extractServiceEndpoint(service: DidService): string | null {
   const endpoint = service.serviceEndpoint;
   if (typeof endpoint === 'string') return endpoint;
   if (endpoint && typeof endpoint === 'object') {
-    const obj = endpoint as { uri?: unknown; urls?: unknown };
-    if (typeof obj.uri === 'string') return obj.uri;
-    if (Array.isArray(obj.urls)) {
-      const first = obj.urls.find((value: unknown) => typeof value === 'string');
+    const objectValue = endpoint as { uri?: unknown; urls?: unknown };
+    if (typeof objectValue.uri === 'string') return objectValue.uri;
+    if (Array.isArray(objectValue.urls)) {
+      const first = objectValue.urls.find((value: unknown) => typeof value === 'string');
       if (typeof first === 'string') return first;
     }
   }

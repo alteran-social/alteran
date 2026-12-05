@@ -143,15 +143,15 @@ export function validateParRequest(metadata: OAuthClientMetadata, request: {
 }
 
 export async function resolveClientJwks(env: Env, metadata: OAuthClientMetadata): Promise<{ keys: JsonWebKey[] }> {
-  let jwks = metadata.jwks;
+  let jwks: unknown = metadata.jwks;
   if (!jwks && metadata.jwks_uri) {
     jwks = await safeFetchJson(env, metadata.jwks_uri, 'client jwks');
   }
-  if (!jwks || typeof jwks !== 'object' || !Array.isArray((jwks as any).keys)) {
+  if (!jwks || typeof jwks !== 'object' || !Array.isArray((jwks as { keys?: unknown }).keys)) {
     throw new Error('invalid JWKS');
   }
-  const keys = (jwks as any).keys;
-  if (!keys.every((key: unknown) => key && typeof key === 'object')) {
+  const keys = (jwks as { keys: unknown[] }).keys;
+  if (!keys.every((key): key is JsonWebKey => Boolean(key && typeof key === 'object'))) {
     throw new Error('invalid JWKS key');
   }
   return { keys };
@@ -218,7 +218,8 @@ export async function verifyClientAssertion(
   try {
     const [h, p] = assertionJwt.split('.');
     if (!h || !p) return null;
-    const header = decodeProtectedHeader(assertionJwt) as any;
+    const header = decodeProtectedHeader(assertionJwt) as { alg?: unknown; typ?: unknown; kid?: unknown };
+    if (typeof header.typ === 'string' && header.typ.toLowerCase() === 'atproto-client-attestation+jwt') return null;
     if (header.alg !== 'ES256') return null;
     const keys: any[] = Array.isArray(jwks?.keys) ? jwks.keys : [];
     if (!keys.length) return null;

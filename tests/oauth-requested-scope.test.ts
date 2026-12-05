@@ -39,9 +39,16 @@ describe('requested OAuth scope', () => {
     expect(resolveRequestedScope('atproto repo:app.bsky.feed.post', DECLARED).tag).toBe('invalid');
   });
 
-  it('leaves permission-set scopes out of the grant because they are not resolved', () => {
+  it('grants valid permission-set include scopes verbatim', () => {
     const declared = 'atproto include:app.bsky.authFullApp';
-    expect(resolveRequestedScope(declared, declared)).toEqual({ tag: 'granted', scope: 'atproto' });
+    expect(resolveRequestedScope(declared, declared)).toEqual({ tag: 'granted', scope: declared });
+  });
+
+  it('rejects malformed space and include scopes rather than stripping them', () => {
+    const badSpace = 'atproto space:invalid';
+    expect(resolveRequestedScope(badSpace, badSpace).tag).toBe('invalid');
+    const badInclude = 'atproto include:not-an-nsid';
+    expect(resolveRequestedScope(badInclude, badInclude).tag).toBe('invalid');
   });
 
   it('leaves a repo scope whose collection is not an NSID out of the grant', () => {

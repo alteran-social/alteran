@@ -20,6 +20,9 @@ import {
   type OauthParFormSummary,
   type OauthParStage,
 } from '../../lib/oauth/observability';
+import { checkRate } from '../../lib/ratelimit';
+import { isLexiconResolutionError } from '../../lib/oauth/lexicon-resolver';
+import { validateRequiredScopeLexicons } from '../../lib/oauth/token-scope';
 
 export const prerender = false;
 
@@ -46,6 +49,12 @@ export async function POST({ locals, request }: APIContext) {
     });
 
   try {
+    const rateLimitResponse = await checkRate(env, request, 'oauth_par', { failClosed: true });
+    if (rateLimitResponse !== null) {
+      log('par_validate', { error: new Error('PAR rate limit exceeded') });
+      return rateLimitResponse;
+    }
+
     const ver = await verifyDpop(env, request, { consumeJti: false, requireNonce: false });
 
     const bodyText = await request.text();
@@ -125,6 +134,18 @@ export async function POST({ locals, request }: APIContext) {
     } catch (e) {
       log('client_auth', { error: e });
       return oauthError('invalid_client', errorMessage(e) ?? 'Client authentication failed', 401);
+    }
+
+    try {
+      await validateRequiredScopeLexicons(env, grantedScope.scope, {
+        signal: request.signal,
+      });
+    } catch (error) {
+      if (isLexiconResolutionError(error)) {
+        log('par_validate', { error });
+        return oauthError('invalid_scope', error.message);
+      }
+      throw error;
     }
 
     const id = crypto.randomUUID().replace(/-/g, '');
