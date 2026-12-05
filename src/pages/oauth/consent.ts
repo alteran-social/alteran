@@ -18,14 +18,37 @@ import { isLoopbackClientId } from '../../lib/oauth/loopback-client';
 
 export const prerender = false;
 
-function parseRequestUri(v: string | null): string | null {
-  const p = 'urn:ietf:params:oauth:request_uri:';
-  if (!v || !v.startsWith(p)) return null;
-  const id = v.slice(p.length);
-  return /^[A-Za-z0-9]+$/.test(id) ? id : null;
+const CONSENT_SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  'X-Frame-Options': 'DENY',
+  'Content-Security-Policy':
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+  'Referrer-Policy': 'no-referrer',
+};
+
+function withConsentSecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [headerName, headerValue] of Object.entries(CONSENT_SECURITY_HEADERS)) {
+    headers.set(headerName, headerValue);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
-export async function GET({ locals, request }: APIContext) {
+function parseRequestUri(value: string | null): string | null {
+  const prefix = 'urn:ietf:params:oauth:request_uri:';
+  if (!value || !value.startsWith(prefix)) return null;
+  const identifier = value.slice(prefix.length);
+  return /^[A-Za-z0-9]+$/.test(identifier) ? identifier : null;
+}
+
+export async function GET(context: APIContext): Promise<Response> {
+  return withConsentSecurityHeaders(await handleConsentGet(context));
+}
+
+async function handleConsentGet({ locals, request }: APIContext): Promise<Response> {
   const { env } = locals;
   const url = new URL(request.url);
   const request_uri = url.searchParams.get('request_uri');
@@ -114,7 +137,11 @@ export async function GET({ locals, request }: APIContext) {
   });
 }
 
-export async function POST({ locals, request }: APIContext) {
+export async function POST(context: APIContext): Promise<Response> {
+  return withConsentSecurityHeaders(await handleConsentPost(context));
+}
+
+async function handleConsentPost({ locals, request }: APIContext): Promise<Response> {
   const { env } = locals;
   if (!isSameOriginPost(request)) {
     return new Response(JSON.stringify({ error: 'invalid_request', error_description: 'same-origin POST required' }), {

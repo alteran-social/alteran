@@ -47,7 +47,8 @@ Single-user recovery is operational recovery. The operator must retain:
 
 - DID control, including `did:web` hosting or PLC rotation authority;
 - DNS and handle control;
-- encrypted access to `USER_PASSWORD`, JWT secrets, and `REPO_SIGNING_KEY`;
+- encrypted access to `USER_PASSWORD`, JWT secrets, `REPO_SIGNING_KEY`, and
+  `REPO_KEM_KEY` (when ATProto Spaces is enabled);
 - D1, R2, and repository CAR backups;
 - the deployment revision and Wrangler configuration needed to restore the
   Worker.
@@ -72,8 +73,9 @@ it should not be treated as local moderation infrastructure.
 
 The explicit unsupported route set is documented in [`API.md`](API.md) and
 tested in `tests/unsupported-routes.test.ts`. That set currently covers public
-signup, invites, signup queue helpers, selected temp account-management
-methods, and the `com.atproto.admin.*` prefix.
+signup, entryway key reservation (`com.atproto.server.reserveSigningKey` and
+`com.atproto.server.reserveKemKey`), invites, signup queue helpers, selected
+temp account-management methods, and the `com.atproto.admin.*` prefix.
 
 Do not add new public account, moderation-admin, report-triage, or ToS
 acceptance routes without first changing this boundary document, adding tests,

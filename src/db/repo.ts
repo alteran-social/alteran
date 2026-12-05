@@ -253,31 +253,62 @@ function rootMutationStatement(
   ).bind(did, commitCid, rev);
 }
 
-function blobPreconditionSql(requiredBlobKeys: string[], did?: string): { sql: string; clause: string; binds: Array<string | number> } {
+const MAX_D1_IN_PARAMETERS = 80;
+const MAX_INLINE_PRECONDITION_KEYS = 40;
+
+function chunkValues(values: readonly string[], chunkSize: number): string[][] {
+  const chunks: string[][] = [];
+  for (let offset = 0; offset < values.length; offset += chunkSize) {
+    chunks.push(values.slice(offset, offset + chunkSize));
+  }
+  return chunks;
+}
+
+function blobPreconditionSql(
+  requiredBlobKeys: readonly string[],
+  did?: string,
+): { readonly sql: string; readonly clause: string; readonly binds: ReadonlyArray<string | number> } {
   if (requiredBlobKeys.length === 0) {
     return { sql: '1 = 1', clause: '', binds: [] };
   }
   if (!did) {
     throw new Error('did is required for blob preconditions');
   }
-  const placeholders = requiredBlobKeys.map(() => '?').join(', ');
-  const sql = `(SELECT COUNT(DISTINCT key) FROM blob WHERE did = ? AND key IN (${placeholders})) = ?`;
+  if (requiredBlobKeys.length <= MAX_INLINE_PRECONDITION_KEYS) {
+    const placeholders = requiredBlobKeys.map(() => '?').join(', ');
+    const sql = `(SELECT COUNT(DISTINCT key) FROM blob WHERE did = ? AND public_eligible = 1 AND key IN (${placeholders})) = ?`;
+    return {
+      sql,
+      clause: ` AND ${sql}`,
+      binds: [did, ...requiredBlobKeys, requiredBlobKeys.length],
+    };
+  }
+  // D1 caps bound parameters at 100 per statement and the ON CONFLICT path binds
+  // this predicate twice, so larger key sets pass as a JSON array.
+  const sql =
+    '(SELECT COUNT(DISTINCT key) FROM blob WHERE did = ? AND public_eligible = 1 AND key IN (SELECT value FROM json_each(?))) = ?';
   return {
     sql,
     clause: ` AND ${sql}`,
-    binds: [did, ...requiredBlobKeys, requiredBlobKeys.length],
+    binds: [did, JSON.stringify(requiredBlobKeys), requiredBlobKeys.length],
   };
 }
 
-async function hasMissingBlobKey(env: Env, requiredBlobKeys: string[]): Promise<boolean> {
-  const did = (await resolveSecret(env.PDS_DID)) ?? 'did:example:single-user';
-  const precondition = blobPreconditionSql(requiredBlobKeys, did);
-  const row = await env.ALTERAN_DB.prepare(
-    `SELECT ${precondition.sql} AS ok`,
-  )
-    .bind(...precondition.binds)
-    .first<{ ok: number }>();
-  return row?.ok !== 1;
+async function hasMissingBlobKey(
+  environment: Env,
+  requiredBlobKeys: readonly string[],
+): Promise<boolean> {
+  const did = (await resolveSecret(environment.PDS_DID)) ?? 'did:example:single-user';
+  for (const chunk of chunkValues(requiredBlobKeys, MAX_D1_IN_PARAMETERS)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    const row = await environment.ALTERAN_DB.prepare(
+      `SELECT (SELECT COUNT(DISTINCT key) FROM blob WHERE did = ? AND public_eligible = 1 AND key IN (${placeholders})) = ? AS ok`,
+    )
+      .bind(did, ...chunk, chunk.length)
+      .first<{ ok: number }>();
+    if (row?.ok !== 1) return true;
+  }
+  return false;
 }
 
 function changedRows(result: unknown): number {

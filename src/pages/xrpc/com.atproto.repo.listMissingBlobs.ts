@@ -1,19 +1,26 @@
 import type { APIContext } from 'astro';
-import { errorMessage } from '../../lib/errors';
+import { eq } from 'drizzle-orm';
+import { getDb } from '../../db/client';
+import { record } from '../../db/schema';
 import { authErrorResponse, authenticateRequest, unauthorized } from '../../lib/auth';
 import { canUseAppPasswordLevelAccess } from '../../lib/auth-scope';
-import { getDb } from '../../db/client';
-import { record, blob_ref } from '../../db/schema';
-import { eq } from 'drizzle-orm';
 import { extractBlobRefs } from '../../lib/blob-refs';
+import { logger } from '../../lib/logger';
+import { resolveSecret } from '../../lib/secrets';
 
 export const prerender = false;
+
+type MissingBlobEntry = {
+  readonly cid: string;
+  readonly recordUri: string;
+};
 
 /**
  * com.atproto.repo.listMissingBlobs
  *
- * Lists blob CIDs that are referenced in records but not present in blob storage.
- * Used during migration to identify which blobs need to be transferred.
+ * Lists blob CIDs that are referenced in public records but not present as
+ * publicly eligible blobs in blob storage. Used during migration to identify
+ * which blobs need to be transferred without exposing private space-only blobs.
  */
 export async function GET({ locals, request, url }: APIContext) {
   const { env } = locals;
@@ -28,70 +35,88 @@ export async function GET({ locals, request, url }: APIContext) {
   }
 
   try {
-    const did = String(env.PDS_DID ?? 'did:example:single-user');
-    const limit = parseInt(url.searchParams.get('limit') || '500');
+    const did = (await resolveSecret(env.PDS_DID)) ?? 'did:example:single-user';
+    const parsedLimit = Number.parseInt(url.searchParams.get('limit') || '500', 10);
+    const limit = Number.isInteger(parsedLimit)
+      ? Math.max(1, Math.min(parsedLimit, 1000))
+      : 500;
     const cursor = url.searchParams.get('cursor') || '';
 
-    const db = getDb(env);
+    const database = getDb(env);
 
-    // Get all records for this DID
-    const records = await db
+    const records = await database
       .select()
       .from(record)
       .where(eq(record.did, did))
       .all();
 
-    // Get all blob refs for this DID
-    const blobs = await db
-      .select()
-      .from(blob_ref)
-      .where(eq(blob_ref.did, did))
-      .all();
+    // Only treat blobs that are publicly eligible (or already linked in
+    // blob_usage) as present so non-space callers cannot probe private
+    // space-only blobs.
+    const existingBlobsResult = await env.ALTERAN_DB.prepare(
+      `SELECT cid
+       FROM blob b
+       WHERE b.did = ?
+         AND (
+           b.public_eligible = 1
+           OR EXISTS (
+             SELECT 1 FROM blob_usage u WHERE u.did = b.did AND u.cid = b.cid
+           )
+         )`,
+    )
+      .bind(did)
+      .all<{ cid: string }>();
 
-    // Create a set of existing blob CIDs
-    const existingBlobCids = new Set(blobs.map(b => b.cid));
+    const existingBlobCids = new Set(
+      (existingBlobsResult.results ?? []).map((row: { cid: string }) => row.cid),
+    );
 
-    // Extract blob references from records
-    const referencedBlobs = new Set<string>();
-    for (const rec of records) {
+    const referencedBlobs = new Map<string, string>();
+    for (const recordRow of records) {
       try {
-        const data = JSON.parse(rec.json);
+        const data: unknown = JSON.parse(recordRow.json);
         const refs = extractBlobRefs(data);
-        refs.forEach(ref => referencedBlobs.add(ref));
+        for (const cid of refs) {
+          if (!referencedBlobs.has(cid)) {
+            referencedBlobs.set(cid, recordRow.uri);
+          }
+        }
       } catch {
-        // Skip invalid JSON
+        // Skip malformed historical record JSON rows rather than failing migration discovery.
       }
     }
 
-    // Find missing blobs
-    const missingBlobs: string[] = [];
-    for (const cid of referencedBlobs) {
+    const missingBlobs: MissingBlobEntry[] = [];
+    for (const [cid, recordUri] of referencedBlobs) {
       if (!existingBlobCids.has(cid)) {
         if (!cursor || cid > cursor) {
-          missingBlobs.push(cid);
+          missingBlobs.push({ cid, recordUri });
         }
       }
     }
 
-    // Sort and limit
-    missingBlobs.sort();
+    missingBlobs.sort((left, right) => (left.cid < right.cid ? -1 : left.cid > right.cid ? 1 : 0));
     const page = missingBlobs.slice(0, limit);
-    const nextCursor = page.length === limit ? page[page.length - 1] : undefined;
+    const nextCursor = page.length === limit ? page[page.length - 1]?.cid : undefined;
 
     return new Response(
       JSON.stringify({
-        blobs: page.map(cid => ({ cid })),
-        cursor: nextCursor,
+        blobs: page,
+        ...(nextCursor ? { cursor: nextCursor } : {}),
       }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
     );
   } catch (error) {
+    logger.error('Failed to list missing blobs', error, {
+      path: url.pathname,
+      method: request.method,
+    });
     return new Response(
       JSON.stringify({
         error: 'InternalServerError',
-        message: errorMessage(error) || 'Failed to list missing blobs'
+        message: 'Failed to list missing blobs',
       }),
-      { status: 500, headers: { 'Content-Type': 'application/json' } }
+      { status: 500, headers: { 'Content-Type': 'application/json' } },
     );
   }
 }

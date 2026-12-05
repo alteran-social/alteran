@@ -12,9 +12,10 @@
     "PDS_MAX_BLOB_SIZE": "5242880"
   },
   // Secrets to set in env (via `wrangler secret put`):
-  // USER_PASSWORD, REFRESH_TOKEN, REFRESH_TOKEN_SECRET
+  // USER_PASSWORD, REFRESH_TOKEN, REFRESH_TOKEN_SECRET, REPO_SIGNING_KEY, REPO_KEM_KEY
   // Optional: PDS_ALLOWED_MIME, PDS_MAX_BLOB_SIZE, PDS_MAX_JSON_BYTES, PDS_RATE_LIMIT_PER_MIN, PDS_CORS_ORIGIN,
-  // PDS_OAUTH_CLIENT_HOSTS (CSV of trusted OAuth client metadata/JWKS hostnames)
+  // PDS_OAUTH_CLIENT_HOSTS (CSV of trusted OAuth client metadata/JWKS hostnames),
+  // REPO_KEM_KEY (32-byte P-256 private scalar in 64-char hex or base64 for ATProto Spaces #atproto_kem)
   "d1_databases": [
     {
       "binding": "ALTERAN_DB",
@@ -45,7 +46,8 @@
   //   { "binding": "REFRESH_TOKEN", "secret_name": "REFRESH_TOKEN", "store_id": "<your-store-id>" },
   //   { "binding": "REFRESH_TOKEN_SECRET", "secret_name": "refresh_token_secret", "store_id": "<your-store-id>" },
   //   { "binding": "PDS_DID", "secret_name": "pds_did", "store_id": "<your-store-id>" },
-  //   { "binding": "PDS_HANDLE", "secret_name": "pds_handle", "store_id": "<your-store-id>" }
+  //   { "binding": "PDS_HANDLE", "secret_name": "pds_handle", "store_id": "<your-store-id>" },
+  //   { "binding": "REPO_KEM_KEY", "secret_name": "repo_kem_key", "store_id": "<your-store-id>" }
   // ],
 
   // Environment-specific configurations

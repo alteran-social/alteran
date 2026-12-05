@@ -1,12 +1,15 @@
 import type { APIContext } from 'astro';
-import { errorMessage } from '../../lib/errors';
+import { eq, count } from 'drizzle-orm';
+import { getDb } from '../../db/client';
+import { getAccountState } from '../../db/dal';
+import { blob_ref, commit_log, record, repo_root } from '../../db/schema';
+import { toWireStatus } from '../../lib/account-state';
 import { authErrorResponse, authenticateRequest, unauthorized } from '../../lib/auth';
 import { canAccessFullAccount } from '../../lib/auth-scope';
-import { getAccountState } from '../../db/dal';
-import { toWireStatus } from '../../lib/account-state';
-import { getDb } from '../../db/client';
-import { repo_root, record, blob_ref, commit_log } from '../../db/schema';
-import { eq, count } from 'drizzle-orm';
+import { isValidDidDocumentForService } from '../../lib/did-document';
+import { errorMessage } from '../../lib/errors';
+import { logger } from '../../lib/logger';
+import { configuredDid } from '../../lib/public-host';
 
 export const prerender = false;
 
@@ -14,11 +17,10 @@ export const prerender = false;
  * com.atproto.server.checkAccountStatus
  *
  * Returns account status including:
- * - Active state
+ * - Active / activated state
+ * - DID document consistency (`validDid`: `#atproto`, `#atproto_pds`, `#atproto_kem`)
  * - Repository head CID and revision
- * - Record count
- * - Blob count
- * - Missing blob count (for migration tracking)
+ * - Record and blob counts
  */
 export async function GET({ locals, request }: APIContext) {
   const { env } = locals;
@@ -33,50 +35,54 @@ export async function GET({ locals, request }: APIContext) {
   }
 
   try {
-    const did = String(env.PDS_DID ?? 'did:example:single-user');
-    const db = getDb(env);
+    const did = await configuredDid(env);
+    const database = getDb(env);
 
-    // Get account state. No row means an unmigrated account, treated as active
-    // for backward compatibility.
+    // Get account state. No row means an unmigrated account, treated as active.
     const accountState = await getAccountState(env, did);
     const wire = accountState ? toWireStatus(accountState) : { active: true };
     const { active, status } = wire;
 
-    // Get repo head
-    const repoRoot = await db
-      .select()
-      .from(repo_root)
-      .where(eq(repo_root.did, did))
-      .get();
+    const [
+      repoRoot,
+      recordCountResult,
+      blobCountResult,
+      latestCommit,
+      validDid,
+    ] = await Promise.all([
+      database
+        .select()
+        .from(repo_root)
+        .where(eq(repo_root.did, did))
+        .get(),
+      database
+        .select({ count: count() })
+        .from(record)
+        .where(eq(record.did, did))
+        .get(),
+      database
+        .select({ count: count() })
+        .from(blob_ref)
+        .where(eq(blob_ref.did, did))
+        .get(),
+      database
+        .select()
+        .from(commit_log)
+        .orderBy(commit_log.seq)
+        .limit(1)
+        .get(),
+      isValidDidDocumentForService(env, did, request.signal),
+    ]);
 
-    // Count records
-    const recordCountResult = await db
-      .select({ count: count() })
-      .from(record)
-      .where(eq(record.did, did))
-      .get();
     const recordCount = recordCountResult?.count ?? 0;
-
-    // Count blobs
-    const blobCountResult = await db
-      .select({ count: count() })
-      .from(blob_ref)
-      .where(eq(blob_ref.did, did))
-      .get();
     const blobCount = blobCountResult?.count ?? 0;
-
-    // Get latest commit sequence
-    const latestCommit = await db
-      .select()
-      .from(commit_log)
-      .orderBy(commit_log.seq)
-      .limit(1)
-      .get();
 
     return new Response(
       JSON.stringify({
         did,
         active,
+        activated: active,
+        validDid,
         ...(status ? { status } : {}),
         head: repoRoot?.commitCid ?? null,
         rev: repoRoot?.rev ?? 0,
@@ -86,20 +92,23 @@ export async function GET({ locals, request }: APIContext) {
         privateStateValues: 0,
         expectedBlobs: blobCount,
         importedBlobs: blobCount,
-        repoBlocks: 0, // Could calculate from blockstore if needed
+        repoBlocks: 0,
         repoRev: repoRoot?.rev?.toString() ?? '0',
         repoCommit: repoRoot?.commitCid ?? null,
         seq: latestCommit?.seq ?? 0,
       }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
     );
   } catch (error) {
+    logger.error('check_account_status_failed', {
+      error: errorMessage(error),
+    });
     return new Response(
       JSON.stringify({
         error: 'InternalServerError',
-        message: errorMessage(error) || 'Failed to check account status'
+        message: 'Failed to check account status',
       }),
-      { status: 500, headers: { 'Content-Type': 'application/json' } }
+      { status: 500, headers: { 'Content-Type': 'application/json' } },
     );
   }
 }

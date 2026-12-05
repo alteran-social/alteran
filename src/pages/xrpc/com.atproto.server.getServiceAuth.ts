@@ -1,10 +1,12 @@
 import type { APIContext } from 'astro';
 import { NSID, ensureValidDid } from '@atproto/syntax';
+import type { Env } from '../../env';
 import { verifyResourceRequestHybrid, dpopResourceUnauthorized, handleResourceAuthError, insufficientScopeResponse, scopeMissingResponse } from '../../lib/oauth/resource';
 import { createServiceAuthToken } from '../../lib/appview';
 import { canMakeRpcCall, type AuthAccessContext } from '../../lib/auth-scope';
-import { PROTECTED_METHODS } from '../../lib/appview/auth-policy';
+import { PROTECTED_METHODS, isProtectedSpaceMethod } from '../../lib/appview/auth-policy';
 import { isPrivilegedMethod, lexiconMethodIn } from '../../lib/privileged-method';
+import { getRuntimeString, resolveSecret } from '../../lib/secrets';
 
 export const prerender = false;
 
@@ -18,6 +20,11 @@ const SERVICE_AUTH_PROTECTED_METHODS: ReadonlySet<string> = new Set([
   'com.atproto.repo.importRepo',
   'com.atproto.server.deleteAccount',
 ]);
+
+function isServiceAuthProtectedMethod(lexiconMethod: string): boolean {
+  return lexiconMethodIn(SERVICE_AUTH_PROTECTED_METHODS, lexiconMethod) ||
+    isProtectedSpaceMethod(lexiconMethod);
+}
 
 export async function GET({ locals, request }: APIContext) {
   const { env } = locals;
@@ -43,6 +50,9 @@ export async function GET({ locals, request }: APIContext) {
   }
   if (!isValidServiceAudience(audience)) {
     return jsonError('InvalidRequest', 'aud must be a DID or DID service reference', 400);
+  }
+  if (await isSelfServiceAudience(env, url, audience)) {
+    return jsonError('InvalidRequest', 'aud cannot target this PDS', 400);
   }
 
   const lexiconMethod = lexParam && lexParam.trim() !== '' ? lexParam.trim() : null;
@@ -95,9 +105,12 @@ function denyServiceAuth(
   audience: string,
 ): Response | null {
   if (lexiconMethod === null) {
-    return access.isFullAccess || access.isAppPassword ? null : scopeMissingResponse();
+    // Only full-access account sessions may mint methodless service auth tokens.
+    // App passwords and OAuth clients must specify an allowed lxm so they cannot
+    // bypass per-method restrictions on Space or privileged hosts.
+    return access.isFullAccess ? null : scopeMissingResponse();
   }
-  if (lexiconMethodIn(SERVICE_AUTH_PROTECTED_METHODS, lexiconMethod)) {
+  if (isServiceAuthProtectedMethod(lexiconMethod)) {
     return insufficientScopeResponse();
   }
   // Same predicate as the proxy. Reference PDS: InvalidRequestError with no
@@ -131,6 +144,100 @@ function isValidServiceAudience(audience: string): boolean {
     return false;
   }
   return fragment === undefined || /^[A-Za-z][A-Za-z0-9._:-]*$/.test(fragment);
+}
+
+type DidWebHostResult =
+  | { readonly tag: 'not-did-web' }
+  | { readonly tag: 'malformed' }
+  | { readonly tag: 'hostname'; readonly hostname: string };
+
+function canonicalizeHostname(rawHost: string | undefined): string | null {
+  const trimmed = rawHost?.trim();
+  if (!trimmed) return null;
+  const candidateUrl = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidateUrl);
+    const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    return hostname || null;
+  } catch {
+    const strippedPort = trimmed.replace(/:\d+$/, '');
+    const normalized = strippedPort.toLowerCase().replace(/\/+$/, '').replace(/\.+$/, '');
+    return normalized || null;
+  }
+}
+
+function parseDidWebAudienceHost(did: string): DidWebHostResult {
+  if (!did.toLowerCase().startsWith('did:web:')) {
+    return { tag: 'not-did-web' };
+  }
+  const rest = did.slice('did:web:'.length);
+  const firstSegment = rest.split(':')[0] ?? '';
+  if (!firstSegment) {
+    return { tag: 'malformed' };
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(firstSegment);
+  } catch {
+    return { tag: 'malformed' };
+  }
+  if (!decoded || /[@/\\?#\s]/.test(decoded)) {
+    return { tag: 'malformed' };
+  }
+  const hostname = canonicalizeHostname(decoded);
+  if (!hostname) {
+    return { tag: 'malformed' };
+  }
+  return { tag: 'hostname', hostname };
+}
+
+async function resolveRuntimeValue(
+  environment: Env,
+  key: 'PDS_DID' | 'PDS_HANDLE' | 'PDS_HOSTNAME',
+): Promise<string> {
+  const direct = await resolveSecret(environment[key]);
+  if (direct) return direct;
+  return (await getRuntimeString(environment, key, '')) ?? '';
+}
+
+async function isSelfServiceAudience(
+  environment: Env,
+  requestUrl: URL,
+  audience: string,
+): Promise<boolean> {
+  const rawDid = audience.split('#')[0] ?? '';
+  const audienceDid = rawDid.toLowerCase();
+  if (!audienceDid) return false;
+
+  const configuredDid = (await resolveRuntimeValue(environment, 'PDS_DID')).trim();
+  if (configuredDid && audienceDid === configuredDid.toLowerCase()) {
+    return true;
+  }
+
+  const parsedAudience = parseDidWebAudienceHost(rawDid);
+  if (parsedAudience.tag === 'malformed') {
+    return true;
+  }
+  if (parsedAudience.tag !== 'hostname') {
+    return false;
+  }
+
+  const selfHostnames = new Set<string>();
+  const configuredDidWeb = configuredDid ? parseDidWebAudienceHost(configuredDid) : null;
+  if (configuredDidWeb?.tag === 'hostname') {
+    selfHostnames.add(configuredDidWeb.hostname);
+  }
+
+  const configuredHostname = await resolveRuntimeValue(environment, 'PDS_HOSTNAME');
+  const configuredHandle = await resolveRuntimeValue(environment, 'PDS_HANDLE');
+  for (const rawHost of [configuredHostname, configuredHandle, requestUrl.hostname]) {
+    const canonical = canonicalizeHostname(rawHost);
+    if (canonical) {
+      selfHostnames.add(canonical);
+    }
+  }
+
+  return selfHostnames.has(parsedAudience.hostname);
 }
 
 function jsonError(error: string, message: string | undefined, status: number): Response {

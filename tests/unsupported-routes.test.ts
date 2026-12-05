@@ -32,6 +32,7 @@ describe('intentionally unsupported single-user XRPC routes', () => {
     for (const [method, nsid] of [
       ['POST', 'com.atproto.server.createAccount'],
       ['POST', 'com.atproto.server.reserveSigningKey'],
+      ['POST', 'com.atproto.server.reserveKemKey'],
       ['GET', 'com.atproto.temp.checkHandleAvailability'],
       ['GET', 'com.atproto.temp.checkSignupQueue'],
       ['POST', 'com.atproto.temp.requestPhoneVerification'],

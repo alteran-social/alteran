@@ -14,10 +14,12 @@ import { checkRate } from '../../lib/ratelimit';
 import { sniffMime, baseMime, readBodyBounded, readStreamBounded } from '../../lib/util';
 import {
   deleteUnreferencedBlobRef,
-  isAccountActive,
+  getAccountState,
+  markBlobPublicEligible,
   registerBlobRefWithQuota,
   sweepEligibleUnreferencedBlobKeys,
 } from '../../db/dal';
+import type { AccountState } from '../../lib/account-state';
 import { resolveSecret } from '../../lib/secrets';
 import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
@@ -28,8 +30,8 @@ export const prerender = false;
 const UPLOAD_BLOB_LXM = 'com.atproto.repo.uploadBlob';
 
 type UploadAuth =
-  | { tag: 'service' }
-  | { tag: 'user'; auth: ResourceAuthContext };
+  | { readonly tag: 'service' }
+  | { readonly tag: 'user'; readonly auth: ResourceAuthContext };
 
 export async function POST({ locals, request }: APIContext) {
   const { env } = locals;
@@ -43,17 +45,12 @@ export async function POST({ locals, request }: APIContext) {
     return jsonError('InvalidRequest', 'authenticated user does not own this repo', 400);
   }
 
-  // Check if account is active
-  const active = await isAccountActive(env, did);
-  if (!active) {
-    return new Response(
-      JSON.stringify({
-        error: 'AccountDeactivated',
-        message: 'Account is deactivated. Activate it before uploading blobs.'
-      }),
-      { status: 403, headers: { 'Content-Type': 'application/json' } }
-    );
-  }
+  // Inbound account/space migration uploads blobs while the account is
+  // deactivated, so allow active and deactivated states while rejecting
+  // takendown, suspended, and deleted accounts.
+  const accountState = await getAccountState(env, did);
+  const accountStateRejection = rejectDisallowedUploadAccountState(accountState);
+  if (accountStateRejection) return accountStateRejection;
 
   const rateLimitResponse = await checkRate(env, request, 'blob', { key: did });
   if (rateLimitResponse) return rateLimitResponse;
@@ -97,6 +94,7 @@ export async function POST({ locals, request }: APIContext) {
       identity.key,
       contentType,
       identity.size,
+      { publicEligible: false },
     );
     if (registration.tag === 'quotaExceeded') {
       return new Response(
@@ -109,16 +107,30 @@ export async function POST({ locals, request }: APIContext) {
     }
     if (registration.tag === 'registered') registeredCid = identity.cid;
 
-    await ensureBlobObject(env, registration.blob.key, buf, registration.blob.mime, registration.blob.size);
+    // Force an R2 write on fresh registrations so object.uploaded strictly
+    // advances past any prior blob_tombstone.deleted_at before public promotion.
+    await ensureBlobObject(
+      env,
+      registration.blob.key,
+      buf,
+      contentType,
+      identity.size,
+      registration.tag === 'registered',
+    );
 
-    // Mirror upstream shape exactly; helpful debugging header
-    // Conform to lexicon: blob object must include $type: 'blob'
+    // Only promote public_eligible (and reconcile MIME on 0 -> 1 or unreferenced
+    // blobs) once the R2 object is durably confirmed present.
+    await markBlobPublicEligible(env, did, identity.cid, contentType);
+
+    // Mirror upstream shape exactly; return the current upload's computed MIME
+    // and size rather than echoing existing.mime so private space metadata is
+    // never disclosed via duplicate-CID probing.
     const body = {
       blob: {
         $type: 'blob',
         ref: { $link: registration.blob.cid },
-        mimeType: registration.blob.mime,
-        size: registration.blob.size,
+        mimeType: contentType,
+        size: identity.size,
       },
     };
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -134,6 +146,23 @@ export async function POST({ locals, request }: APIContext) {
       return jsonError('PayloadTooLarge', 'blob exceeds maximum size', 413);
     }
     return new Response(JSON.stringify({ error: 'UploadFailed' }), { status: 500 });
+  }
+}
+
+function rejectDisallowedUploadAccountState(
+  accountState: AccountState | null,
+): Response | null {
+  if (accountState === null) return null;
+  switch (accountState.tag) {
+    case 'active':
+    case 'deactivated':
+      return null;
+    case 'takendown':
+      return jsonError('AccountTakedown', 'Account has been taken down.', 403);
+    case 'suspended':
+      return jsonError('AccountSuspended', 'Account is suspended.', 403);
+    case 'deleted':
+      return jsonError('AccountDeleted', 'Account has been deleted.', 403);
   }
 }
 
@@ -232,9 +261,12 @@ async function ensureBlobObject(
   body: ArrayBuffer,
   contentType: string,
   expectedSize: number,
+  forcePut: boolean,
 ): Promise<void> {
-  const existing = await env.ALTERAN_BLOBS.head(key);
-  if (existing?.size === expectedSize) return;
+  if (!forcePut) {
+    const existing = await env.ALTERAN_BLOBS.head(key);
+    if (existing?.size === expectedSize) return;
+  }
   await env.ALTERAN_BLOBS.put(key, body, { httpMetadata: { contentType } });
 }
 

@@ -15,12 +15,20 @@ export {
   getRecordBlobKeys,
   listOrphanBlobKeys,
   listOrphanBlobRefs,
+  markBlobPublicEligible,
+  purgeTombstonedBlobsFromR2,
   putBlobRef,
   registerBlobRefWithQuota,
   sweepEligibleUnreferencedBlobKeys,
   updateBlobQuota,
 } from './blob';
-export type { BlobKeyRef, BlobRefMetadata, BlobRegistrationResult } from './blob';
+export type {
+  BlobKeyRef,
+  BlobRefMetadata,
+  BlobRegistrationResult,
+  PurgeTombstonedBlobsOptions,
+  PutBlobOptions,
+} from './blob';
 
 export type CommitGuard = {
   did: string;
@@ -47,10 +55,16 @@ export async function listRecords(env: Env) {
   return db.select().from(record).all();
 }
 
-export async function getRecordsByCids(env: Env, cids: string[]) {
+export async function getRecordsByCids(environment: Env, cids: readonly string[]) {
   if (!cids.length) return [] as Awaited<ReturnType<typeof listRecords>>;
-  const db = getDb(env);
-  return db.select().from(record).where(inArray(record.cid, cids)).all();
+  const database = getDb(environment);
+  const uniqueCids = Array.from(new Set(cids));
+  const rows: Awaited<ReturnType<typeof listRecords>> = [];
+  for (const chunk of chunkValues(uniqueCids, MAX_D1_IN_PARAMETERS)) {
+    const chunkRows = await database.select().from(record).where(inArray(record.cid, chunk)).all();
+    rows.push(...chunkRows);
+  }
+  return rows;
 }
 
 export async function setRecordBlobUsage(env: Env, did: string, uri: string, keys: string[]) {
@@ -100,7 +114,7 @@ export async function repairRecordBlobUsageForCurrentRecord(
            ON root.did = ? AND root.commit_cid = ?
          INNER JOIN record current_record
            ON current_record.uri = ? AND current_record.did = ? AND current_record.cid = ?
-         WHERE b.did = ? AND b.key = ?${blobPrecondition.clause}`,
+         WHERE b.did = ? AND b.key = ? AND b.public_eligible = 1${blobPrecondition.clause}`,
       ).bind(did, uri, key, did, expectedCommitCid, uri, did, cid, did, key, ...blobPrecondition.binds),
     );
   }
@@ -219,6 +233,7 @@ export function setRecordBlobUsageStatements(
            FROM blob b
            WHERE b.did = ?
              AND b.key = ?
+             AND b.public_eligible = 1
              AND EXISTS (
                SELECT 1 FROM repo_root WHERE did = ? AND commit_cid = ?
              )`,
@@ -230,12 +245,23 @@ export function setRecordBlobUsageStatements(
           `INSERT INTO blob_usage (did, record_uri, key, cid, repo_rev)
            SELECT ?, ?, ?, b.cid, COALESCE((SELECT rev FROM repo_root WHERE did = ?), '')
            FROM blob b
-           WHERE b.did = ? AND b.key = ?`,
+           WHERE b.did = ? AND b.key = ? AND b.public_eligible = 1`,
         ).bind(did, uri, key, did, did, key),
       );
     }
   }
   return statements;
+}
+
+const MAX_D1_IN_PARAMETERS = 80;
+const MAX_INLINE_PRECONDITION_KEYS = 40;
+
+function chunkValues(values: readonly string[], chunkSize: number): string[][] {
+  const chunks: string[][] = [];
+  for (let offset = 0; offset < values.length; offset += chunkSize) {
+    chunks.push(values.slice(offset, offset + chunkSize));
+  }
+  return chunks;
 }
 
 function changedRows(result: unknown): number {
@@ -244,25 +270,44 @@ function changedRows(result: unknown): number {
   return typeof changes === 'number' ? changes : 0;
 }
 
-function blobKeyPreconditionSql(keys: string[], did: string): { sql: string; clause: string; binds: Array<string | number> } {
+function blobKeyPreconditionSql(
+  keys: readonly string[],
+  did: string,
+): { readonly sql: string; readonly clause: string; readonly binds: ReadonlyArray<string | number> } {
   if (keys.length === 0) return { sql: '1 = 1', clause: '', binds: [] };
-  const placeholders = keys.map(() => '?').join(', ');
-  const sql = `(SELECT COUNT(DISTINCT key) FROM blob WHERE did = ? AND key IN (${placeholders})) = ?`;
+  if (keys.length <= MAX_INLINE_PRECONDITION_KEYS) {
+    const placeholders = keys.map(() => '?').join(', ');
+    const sql = `(SELECT COUNT(DISTINCT key) FROM blob WHERE did = ? AND public_eligible = 1 AND key IN (${placeholders})) = ?`;
+    return {
+      sql,
+      clause: ` AND ${sql}`,
+      binds: [did, ...keys, keys.length],
+    };
+  }
+  const sql =
+    '(SELECT COUNT(DISTINCT key) FROM blob WHERE did = ? AND public_eligible = 1 AND key IN (SELECT value FROM json_each(?))) = ?';
   return {
     sql,
     clause: ` AND ${sql}`,
-    binds: [did, ...keys, keys.length],
+    binds: [did, JSON.stringify(keys), keys.length],
   };
 }
 
-async function hasMissingBlobKey(env: Env, did: string, keys: string[]): Promise<boolean> {
-  const precondition = blobKeyPreconditionSql(keys, did);
-  const row = await env.ALTERAN_DB.prepare(
-    `SELECT ${precondition.sql} AS ok`,
-  )
-    .bind(...precondition.binds)
-    .first<{ ok: number }>();
-  return row?.ok !== 1;
+async function hasMissingBlobKey(
+  environment: Env,
+  did: string,
+  keys: readonly string[],
+): Promise<boolean> {
+  for (const chunk of chunkValues(keys, MAX_D1_IN_PARAMETERS)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    const row = await environment.ALTERAN_DB.prepare(
+      `SELECT (SELECT COUNT(DISTINCT key) FROM blob WHERE did = ? AND public_eligible = 1 AND key IN (${placeholders})) = ? AS ok`,
+    )
+      .bind(did, ...chunk, chunk.length)
+      .first<{ ok: number }>();
+    if (row?.ok !== 1) return true;
+  }
+  return false;
 }
 
 // Account state management for migration support. Reads/writes route through

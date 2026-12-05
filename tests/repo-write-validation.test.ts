@@ -68,7 +68,7 @@ describe('repo write validation', () => {
     }, 'did:example:someone-else');
 
     expect(res.status).toBe(400);
-    expect((await json(res)).error).toBe('InvalidRequest');
+    expect((await json(res)).error).toBe('InvalidToken');
   });
 
   it('accepts the configured handle case-insensitively as the repo identifier', async () => {
@@ -363,8 +363,7 @@ describe('repo write validation', () => {
     expect(res.status).toBe(403);
     expect(res.headers.get('content-type')).toContain('application/json');
     expect((await json(res)).error).toBe('ScopeMissingError');
-    const rateRows = await env.ALTERAN_DB.prepare('SELECT count(*) AS count FROM sqlite_master WHERE name = ?')
-      .bind('rate_limit')
+    const rateRows = await env.ALTERAN_DB.prepare('SELECT count(*) AS count FROM rate_limit')
       .first<{ count: number }>();
     expect(rateRows?.count).toBe(0);
   });
@@ -392,7 +391,7 @@ describe('repo write validation', () => {
     expect(limited.status).toBe(429);
 
     const row = await env.ALTERAN_DB.prepare(
-      'SELECT count FROM rate_limit WHERE ip = ? AND bucket = ?',
+      'SELECT count FROM rate_limit WHERE key = ? AND bucket = ?',
     ).bind(env.PDS_DID, 'writes').first<{ count: number }>();
     expect(row?.count).toBe(1);
   });

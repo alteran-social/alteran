@@ -1,17 +1,40 @@
 import type { APIContext } from 'astro';
 import { authErrorResponse, authenticateRequest, unauthorized } from '../../lib/auth';
 import { canAccessFullAccount } from '../../lib/auth-scope';
+import { errorMessage, XRPCError } from '../../lib/errors';
+import { logger } from '../../lib/logger';
+import {
+  canonicalPdsOrigin,
+  configuredHandle,
+  validAtprotoHandle,
+} from '../../lib/public-host';
 import { resolveSecret } from '../../lib/secrets';
-import { canonicalPdsOrigin, configuredHandle, validAtprotoHandle } from '../../lib/public-host';
+import {
+  loadKemKeypair,
+  loadPlcRotationKeypair,
+  loadSigningKeypair,
+} from '../../lib/space/keys';
 
 export const prerender = false;
+
+function jsonError(status: number, error: string, message: string): Response {
+  return new Response(
+    JSON.stringify({ error, message }),
+    { status, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
+function isRedirectResponse(response: Response): boolean {
+  return response.type === 'opaqueredirect' ||
+    (response.status >= 300 && response.status < 400);
+}
 
 /**
  * com.atproto.identity.getRecommendedDidCredentials
  *
- * Returns the recommended DID credentials for the current account.
- * This includes the handle, signing key, and PDS endpoint that should be
- * used when updating the PLC identity.
+ * Returns the recommended DID credentials for the current account, including
+ * handle, `#atproto` signing key, `#atproto_kem` key (when configured),
+ * rotation keys, and canonical PDS service endpoint.
  */
 export async function GET({ locals, request }: APIContext) {
   const { env } = locals;
@@ -30,73 +53,81 @@ export async function GET({ locals, request }: APIContext) {
     const claimedHandle = validAtprotoHandle(handle);
     const serviceEndpoint = await canonicalPdsOrigin(env);
 
-    // Always ES256K: derive did:key from the secp256k1 signing key
-    let didKey: string | undefined;
-    const priv = (await resolveSecret(env.REPO_SIGNING_KEY))?.trim();
-    if (!priv) {
-      return new Response(
-        JSON.stringify({ error: 'InvalidRequest', message: 'REPO_SIGNING_KEY not configured for ES256K' }),
-        { status: 400, headers: { 'Content-Type': 'application/json' } },
-      );
-    }
-    try {
-      const { Secp256k1Keypair } = await import('@atproto/crypto');
-      let keypair: { did: () => string };
-      if (/^[0-9a-fA-F]{64}$/.test(priv)) {
-        keypair = await Secp256k1Keypair.import(priv);
-      } else {
-        const bin = atob(priv.replace(/\s+/g, ''));
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        keypair = await Secp256k1Keypair.import(bytes);
-      }
-      didKey = keypair.did();
-    } catch (keypairError) {
-      console.error('REPO_SIGNING_KEY did:key derivation failed:', keypairError);
-      return new Response(
-        JSON.stringify({ error: 'InvalidRequest', message: 'Failed to derive secp256k1 did:key from REPO_SIGNING_KEY' }),
-        { status: 400, headers: { 'Content-Type': 'application/json' } },
+    const signingKeypair = await loadSigningKeypair(env);
+    if (!signingKeypair) {
+      return jsonError(
+        400,
+        'InvalidRequest',
+        'REPO_SIGNING_KEY not configured for ES256K',
       );
     }
 
-    // Get current PLC data to preserve rotation keys
+    const kemKeypair = await loadKemKeypair(env);
+    const rotationKeypair = await loadPlcRotationKeypair(env);
+
     const did = await resolveSecret(env.PDS_DID);
     if (!did) {
-      return new Response(JSON.stringify({ error: 'InvalidRequest', message: 'PDS_DID is not configured' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+      return jsonError(400, 'InvalidRequest', 'PDS_DID is not configured');
     }
-    const plcResponse = await fetch(`https://plc.directory/${did}/data`);
+
+    const plcResponse = await fetch(
+      `https://plc.directory/${encodeURIComponent(did)}/data`,
+      {
+        redirect: 'manual',
+        signal: request.signal,
+      },
+    );
 
     let rotationKeys: string[] = [];
-    if (plcResponse.ok) {
-      const plcData = await plcResponse.json() as { rotationKeys?: string[] };
-      rotationKeys = plcData.rotationKeys || [];
+    if (!isRedirectResponse(plcResponse) && plcResponse.ok) {
+      const plcData: unknown = await plcResponse.json();
+      if (
+        plcData !== null &&
+        typeof plcData === 'object' &&
+        Object.hasOwn(plcData, 'rotationKeys') &&
+        Array.isArray((plcData as { rotationKeys?: unknown }).rotationKeys)
+      ) {
+        rotationKeys = (plcData as { rotationKeys: unknown[] }).rotationKeys.filter(
+          (entry): entry is string => typeof entry === 'string',
+        );
+      }
     }
+    if (rotationKeys.length === 0 && rotationKeypair) {
+      rotationKeys = [rotationKeypair.did()];
+    }
+
+    const verificationMethods: Record<string, string> = {
+      atproto: signingKeypair.did(),
+      ...(kemKeypair ? { atproto_kem: kemKeypair.did() } : {}),
+    };
 
     const credentials = {
       rotationKeys,
       alsoKnownAs: claimedHandle ? [`at://${claimedHandle}`] : [],
-      verificationMethods: { atproto: didKey },
+      verificationMethods,
       services: {
         atproto_pds: {
           type: 'AtprotoPersonalDataServer',
-          endpoint: serviceEndpoint
-        }
-      }
+          endpoint: serviceEndpoint,
+        },
+      },
     };
 
     return new Response(
       JSON.stringify(credentials),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
     );
   } catch (error) {
-    console.error('Get recommended credentials error:', error);
-    const message = error instanceof Error ? error.message : 'Failed to get recommended credentials';
-    return new Response(
-      JSON.stringify({
-        error: 'InternalServerError',
-        message,
-      }),
-      { status: 500, headers: { 'Content-Type': 'application/json' } }
+    if (error instanceof XRPCError) {
+      return error.toResponse();
+    }
+    logger.error('get_recommended_did_credentials_failed', {
+      error: errorMessage(error),
+    });
+    return jsonError(
+      500,
+      'InternalServerError',
+      'Failed to get recommended credentials',
     );
   }
 }

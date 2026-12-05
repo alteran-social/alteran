@@ -1,6 +1,9 @@
 import { describe, it } from "./helpers/bdd";
 import { expect } from "@std/expect";
+import { createCorsPreflightResponse } from '../src/lib/cors';
+import { isLocalDebugAllowed } from '../src/lib/local-debug';
 import { normalizePdsRequestForAstro } from '../src/worker/normalize-request';
+import type { Env } from '../src/env';
 
 describe('normalizePdsRequestForAstro', () => {
   it('leaves non-XRPC requests unchanged', () => {
@@ -99,5 +102,64 @@ describe('normalizePdsRequestForAstro', () => {
     expect(normalized.headers.get('origin')).toBe('https://rawkode.dev');
     expect(normalized.headers.get('content-type')).toBe('application/vnd.dasl.star');
     expect(await normalized.text()).toBe('star-chunk-1-star-chunk-2');
+  });
+});
+
+describe('worker runtime CORS preflight and debug gating', () => {
+  it('lists explicit Space and auth headers on XRPC OPTIONS preflight', () => {
+    const response = createCorsPreflightResponse(
+      new Request('https://pds.example/xrpc/com.atproto.space.getRecord', { method: 'OPTIONS' }),
+    );
+    expect(response.status).toBe(204);
+    expect(response.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    const allowHeaders = response.headers.get('Access-Control-Allow-Headers') ?? '';
+    for (const requiredHeader of [
+      'Authorization',
+      'DPoP',
+      'Accept-Signature',
+      'Signature',
+      'Signature-Input',
+      'Atproto-Space-Audience',
+      'Content-Type',
+    ]) {
+      expect(allowHeaders).toContain(requiredHeader);
+    }
+    expect(allowHeaders).not.toContain('*');
+  });
+
+  it('omits CORS wildcard headers on /oauth/authorize and /oauth/consent OPTIONS including encoded/slash variants', () => {
+    for (const path of [
+      '/oauth/authorize',
+      '/oauth/consent',
+      '/oauth/%63onsent',
+      '/oauth/%61uthorize',
+      '//oauth/consent',
+      '/oauth//consent',
+    ]) {
+      const response = createCorsPreflightResponse(
+        new Request(`https://pds.example${path}`, { method: 'OPTIONS' }),
+      );
+      expect(response.status).toBe(204);
+      expect(response.headers.get('Access-Control-Allow-Origin')).toBeNull();
+      expect(response.headers.get('Access-Control-Allow-Headers')).toBeNull();
+      expect(response.headers.get('Access-Control-Allow-Methods')).toBeNull();
+    }
+  });
+
+  it('restricts local debug routes to local/dev loopback hosts and fails closed without loopback host', () => {
+    const localRequest = new Request('http://localhost:4321/debug/sequencer');
+    const remoteRequest = new Request('https://pds.example/debug/sequencer');
+
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'production', PDS_HOSTNAME: 'localhost' } as Env, localRequest)).toBe(false);
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'staging', PDS_HOSTNAME: 'localhost' } as Env, localRequest)).toBe(false);
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'development' } as Env)).toBe(false);
+    expect(isLocalDebugAllowed({} as Env, remoteRequest)).toBe(false);
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'development', PDS_HOSTNAME: 'localhost' } as Env, remoteRequest)).toBe(false);
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'development', PDS_HOSTNAME: 'pds.example' } as Env, localRequest)).toBe(false);
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'development', PDS_HOSTNAME: 'evil-localhost.example' } as Env, localRequest)).toBe(false);
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'development', PDS_HOSTNAME: '127.evil.com' } as Env, localRequest)).toBe(false);
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'development', PDS_HOSTNAME: 'localhost:4321' } as Env, localRequest)).toBe(true);
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'development', PDS_HOSTNAME: '127.0.0.1:8787' } as Env)).toBe(true);
+    expect(isLocalDebugAllowed({ ENVIRONMENT: 'development', PDS_HOSTNAME: '::1' } as Env)).toBe(true);
   });
 });

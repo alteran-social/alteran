@@ -56,6 +56,7 @@ The unsupported set includes:
 
 - `com.atproto.server.createAccount`
 - `com.atproto.server.reserveSigningKey`
+- `com.atproto.server.reserveKemKey`
 - `com.atproto.server.createInviteCode`
 - `com.atproto.server.createInviteCodes`
 - `com.atproto.server.getAccountInviteCodes`
@@ -701,6 +702,59 @@ endpoint returns:
   "message": "Handle updates require PDS reconfiguration for single-user mode"
 }
 ```
+
+---
+
+### `/.well-known/did.json` and `REPO_KEM_KEY` (`#atproto_kem`)
+
+When `REPO_SIGNING_KEY` (secp256k1) and/or `REPO_KEM_KEY` (P-256, 32-byte private scalar encoded as 64-character hex or base64) are configured, Alteran publishes their `Multikey` verification methods in `/.well-known/did.json` and session/repository `didDoc` payloads:
+
+- `${did}#atproto` (`type: "Multikey"`): secp256k1 signing key
+- `${did}#atproto_kem` (`type: "Multikey"`): P-256 KEM key used for ATProto Spaces MAC authentication
+
+When verification methods are present, `@context` includes `https://w3id.org/security/multikey/v1`.
+
+### com.atproto.identity.getRecommendedDidCredentials
+
+Get recommended DID credentials for PLC updates.
+
+**Method**: `GET`
+**Auth**: Required (full-account access)
+
+Returns `rotationKeys`, `alsoKnownAs`, `services.atproto_pds`, and `verificationMethods` containing `atproto` (from `REPO_SIGNING_KEY`) plus `atproto_kem` (from `REPO_KEM_KEY`, when configured).
+
+### com.atproto.identity.signPlcOperation
+
+Sign a PLC update operation using `PDS_PLC_ROTATION_KEY`.
+
+**Method**: `POST`
+**Auth**: Required (full-account access)
+
+When `REPO_SIGNING_KEY` is configured, `verificationMethods.atproto` must match it (`400 InvalidRequest` otherwise). When `REPO_KEM_KEY` is configured, `verificationMethods.atproto_kem` must match it — omitting `verificationMethods` preserves or fills `atproto_kem`, while explicitly dropping or mismatching `atproto_kem` fails with `400 IncorrectKemKey`.
+
+### com.atproto.identity.submitPlcOperation
+
+Validate and submit a signed PLC operation to `plc.directory`.
+
+**Method**: `POST`
+**Auth**: Required (full-account access)
+
+Validates operation shape (`type === "plc_operation"`), `services.atproto_pds` type and canonical PDS origin, `rotationKeys` (when `PDS_PLC_ROTATION_KEY` is set), `verificationMethods.atproto` (when `REPO_SIGNING_KEY` is set), and `verificationMethods.atproto_kem` (`400 IncorrectKemKey` if dropped, mismatched, or supplied while `REPO_KEM_KEY` is unset). On success, emits an `#identity` firehose event and invalidates cached DID documents.
+
+Operators migrating an existing `did:plc` deployment can publish `#atproto_kem` with:
+
+```bash
+deno run -A scripts/publish-kem-key.ts --pds https://your-pds.example.com --identifier user.example.com
+```
+
+### com.atproto.server.checkAccountStatus
+
+Inspect account activation, repository counters, and DID document consistency.
+
+**Method**: `GET`
+**Auth**: Required (full-account access)
+
+Returns `activated`, `validDid` (verifying `#atproto`, `#atproto_pds`, `#atproto_kem`, and PLC rotation keys against live `did:plc` / `did:web` resolution), and repository/blob status fields.
 
 ---
 

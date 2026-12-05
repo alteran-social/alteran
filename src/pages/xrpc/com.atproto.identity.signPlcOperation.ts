@@ -1,17 +1,163 @@
 import type { APIContext } from 'astro';
+import * as dagCbor from '@ipld/dag-cbor';
+import { CID } from 'multiformats/cid';
+import { sha256 } from 'multiformats/hashes/sha2';
+import * as uint8arrays from 'uint8arrays';
 import { authErrorResponse, authenticateRequest, unauthorized } from '../../lib/auth';
 import { canAccessFullAccount } from '../../lib/auth-scope';
+import { errorMessage, XRPCError } from '../../lib/errors';
+import { logger } from '../../lib/logger';
 import { resolveSecret } from '../../lib/secrets';
+import {
+  loadKemKeypair,
+  loadPlcRotationKeypair,
+  loadSigningKeypair,
+} from '../../lib/space/keys';
 
 export const prerender = false;
+
+const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+type PlcServiceInput = {
+  readonly type?: string;
+  readonly endpoint?: string;
+};
+
+type SignPlcOperationBody = {
+  readonly token?: string;
+  readonly rotationKeys?: readonly string[];
+  readonly alsoKnownAs?: readonly string[];
+  readonly verificationMethods?: Readonly<Record<string, string>>;
+  readonly services?: Readonly<Record<string, PlcServiceInput>>;
+};
+
+type PlcDocumentData = {
+  readonly rotationKeys?: readonly string[];
+  readonly alsoKnownAs?: readonly string[];
+  readonly verificationMethods?: Readonly<Record<string, string>>;
+  readonly services?: Readonly<Record<string, PlcServiceInput>>;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasForbiddenKeys(record: Record<string, unknown>): boolean {
+  return Object.keys(record).some((key) => FORBIDDEN_OBJECT_KEYS.has(key));
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+}
+
+function parseStringRecord(value: unknown): Record<string, string> | null {
+  if (!isRecord(value) || hasForbiddenKeys(value)) return null;
+  const parsed: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry !== 'string') return null;
+    parsed[key] = entry;
+  }
+  return parsed;
+}
+
+function parseServicesRecord(
+  value: unknown,
+): Record<string, PlcServiceInput> | null {
+  if (!isRecord(value) || hasForbiddenKeys(value)) return null;
+  const parsed: Record<string, PlcServiceInput> = {};
+  for (const [serviceName, rawService] of Object.entries(value)) {
+    if (!isRecord(rawService) || hasForbiddenKeys(rawService)) return null;
+    if (rawService.type !== undefined && typeof rawService.type !== 'string') {
+      return null;
+    }
+    if (
+      rawService.endpoint !== undefined &&
+      typeof rawService.endpoint !== 'string'
+    ) {
+      return null;
+    }
+    parsed[serviceName] = {
+      ...(typeof rawService.type === 'string' ? { type: rawService.type } : {}),
+      ...(typeof rawService.endpoint === 'string'
+        ? { endpoint: rawService.endpoint }
+        : {}),
+    };
+  }
+  return parsed;
+}
+
+function parseSignPlcBody(value: unknown): SignPlcOperationBody | null {
+  if (!isRecord(value) || hasForbiddenKeys(value)) return null;
+  if (value.token !== undefined && typeof value.token !== 'string') return null;
+  if (value.rotationKeys !== undefined && !isStringArray(value.rotationKeys)) {
+    return null;
+  }
+  if (value.alsoKnownAs !== undefined && !isStringArray(value.alsoKnownAs)) {
+    return null;
+  }
+  let verificationMethods: Record<string, string> | undefined;
+  if (value.verificationMethods !== undefined) {
+    const parsedMethods = parseStringRecord(value.verificationMethods);
+    if (!parsedMethods) return null;
+    verificationMethods = parsedMethods;
+  }
+  let services: Record<string, PlcServiceInput> | undefined;
+  if (value.services !== undefined) {
+    const parsedServices = parseServicesRecord(value.services);
+    if (!parsedServices) return null;
+    services = parsedServices;
+  }
+
+  return {
+    ...(typeof value.token === 'string' ? { token: value.token } : {}),
+    ...(value.rotationKeys ? { rotationKeys: value.rotationKeys } : {}),
+    ...(value.alsoKnownAs ? { alsoKnownAs: value.alsoKnownAs } : {}),
+    ...(verificationMethods ? { verificationMethods } : {}),
+    ...(services ? { services } : {}),
+  };
+}
+
+function parsePlcDocumentData(value: unknown): PlcDocumentData {
+  if (!isRecord(value)) return {};
+  const verificationMethods = parseStringRecord(value.verificationMethods);
+  const services = parseServicesRecord(value.services);
+  return {
+    ...(isStringArray(value.rotationKeys) ? { rotationKeys: value.rotationKeys } : {}),
+    ...(isStringArray(value.alsoKnownAs) ? { alsoKnownAs: value.alsoKnownAs } : {}),
+    ...(verificationMethods ? { verificationMethods } : {}),
+    ...(services ? { services } : {}),
+  };
+}
+
+function getOwnString(
+  record: Readonly<Record<string, string>>,
+  key: string,
+): string | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+function isRedirectResponse(response: Response): boolean {
+  return response.type === 'opaqueredirect' ||
+    (response.status >= 300 && response.status < 400);
+}
+
+function jsonError(status: number, error: string, message: string): Response {
+  return new Response(
+    JSON.stringify({ error, message }),
+    { status, headers: { 'Content-Type': 'application/json' } },
+  );
+}
 
 /**
  * com.atproto.identity.signPlcOperation
  *
  * Signs a PLC update operation with the server's PLC rotation key and returns it
- * to the caller. This endpoint mirrors the behavior of a PDS that controls the
- * PLC rotation key directly (single-user deployments), so the email challenge
- * token is accepted but not enforced here.
+ * to the caller. Single-user deployments control the rotation key directly, so
+ * the email challenge token is accepted without enforcement.
  */
 export async function POST({ locals, request }: APIContext) {
   const { env } = locals;
@@ -26,115 +172,160 @@ export async function POST({ locals, request }: APIContext) {
   }
 
   try {
-    const body = await request.json() as {
-      token?: string;
-      rotationKeys?: string[];
-      alsoKnownAs?: string[];
-      verificationMethods?: Record<string, string>;
-      services?: Record<string, { type: string; endpoint: string }>;
-    };
+    let rawBody: unknown;
+    try {
+      rawBody = await request.json();
+    } catch {
+      return jsonError(400, 'InvalidRequest', 'Malformed JSON body');
+    }
 
-    // NOTE: For single-user PDS we don't enforce email token checks.
-    if (!body || typeof body !== 'object') {
-      return jsonErr(400, 'InvalidRequest', 'Malformed JSON body');
+    const parsedBody = parseSignPlcBody(rawBody);
+    if (!parsedBody) {
+      return jsonError(400, 'InvalidRequest', 'Malformed JSON body');
     }
 
     const did = (await resolveSecret(env.PDS_DID)) ?? '';
     if (!did || !did.startsWith('did:')) {
-      return jsonErr(400, 'InvalidRequest', 'PDS_DID is not configured');
+      return jsonError(400, 'InvalidRequest', 'PDS_DID is not configured');
     }
 
-    const privHex = ((await resolveSecret(env.PDS_PLC_ROTATION_KEY)) || '').trim();
-    if (!privHex) {
-      return jsonErr(500, 'ServerMisconfigured', 'PDS_PLC_ROTATION_KEY is not configured');
+    const rotationKeypair = await loadPlcRotationKeypair(env);
+    if (!rotationKeypair) {
+      return jsonError(
+        500,
+        'ServerMisconfigured',
+        'PDS_PLC_ROTATION_KEY is not configured',
+      );
     }
-    const { Secp256k1Keypair } = await import('@atproto/crypto');
-    const dagCbor = await import('@ipld/dag-cbor');
-    const { sha256 } = await import('multiformats/hashes/sha2');
-    const { CID } = await import('multiformats/cid');
-    const u8a = await import('uint8arrays');
 
-    const signer = await Secp256k1Keypair.import(privHex);
+    const signingKeypair = await loadSigningKeypair(env);
+    const kemKeypair = await loadKemKeypair(env);
 
-    const lastResponse = await fetch(`https://plc.directory/${encodeURIComponent(did)}/log/last`);
-    if (!lastResponse.ok) {
+    const encodedDid = encodeURIComponent(did);
+    const lastResponse = await fetch(
+      `https://plc.directory/${encodedDid}/log/last`,
+      { redirect: 'manual', signal: request.signal },
+    );
+    if (isRedirectResponse(lastResponse) || !lastResponse.ok) {
       const text = await lastResponse.text();
-      return jsonErr(lastResponse.status, 'PlcFetchFailed', `Failed to fetch last op: ${text}`);
+      return jsonError(
+        isRedirectResponse(lastResponse) ? 502 : lastResponse.status,
+        'PlcFetchFailed',
+        `Failed to fetch last op: ${text}`,
+      );
     }
-    const lastOp = (await lastResponse.json()) as { type?: string };
-    if (lastOp?.type === 'plc_tombstone') {
-      return jsonErr(400, 'DidTombstoned', 'DID is tombstoned');
+    const lastOperation: unknown = await lastResponse.json();
+    if (isRecord(lastOperation) && lastOperation.type === 'plc_tombstone') {
+      return jsonError(400, 'DidTombstoned', 'DID is tombstoned');
     }
-    const lastOpCbor = dagCbor.encode(lastOp);
-    const mh = await sha256.digest(lastOpCbor);
-    const prevCid = CID.createV1(dagCbor.code, mh);
+    const lastOperationCbor = dagCbor.encode(lastOperation);
+    const previousDigest = await sha256.digest(lastOperationCbor);
+    const previousCid = CID.createV1(dagCbor.code, previousDigest);
 
-    const dataResponse = await fetch(`https://plc.directory/${encodeURIComponent(did)}/data`);
-    if (!dataResponse.ok) {
+    const dataResponse = await fetch(
+      `https://plc.directory/${encodedDid}/data`,
+      { redirect: 'manual', signal: request.signal },
+    );
+    if (isRedirectResponse(dataResponse) || !dataResponse.ok) {
       const text = await dataResponse.text();
-      return jsonErr(dataResponse.status, 'PlcFetchFailed', `Failed to fetch document data: ${text}`);
+      return jsonError(
+        isRedirectResponse(dataResponse) ? 502 : dataResponse.status,
+        'PlcFetchFailed',
+        `Failed to fetch document data: ${text}`,
+      );
     }
-    type PlcDoc = {
-      rotationKeys?: string[];
-      alsoKnownAs?: string[];
-      verificationMethods?: Record<string, string>;
-      services?: Record<string, { type?: string; endpoint?: string }>;
+    const documentData = parsePlcDocumentData(await dataResponse.json());
+
+    const rotationKeys = [...(parsedBody.rotationKeys ?? documentData.rotationKeys ?? [])];
+    const alsoKnownAs = [...(parsedBody.alsoKnownAs ?? documentData.alsoKnownAs ?? [])];
+
+    const documentVerificationMethods = documentData.verificationMethods ?? {};
+    const documentKemKey = getOwnString(documentVerificationMethods, 'atproto_kem');
+    const verificationMethods: Record<string, string> =
+      parsedBody.verificationMethods !== undefined
+        ? { ...parsedBody.verificationMethods }
+        : {
+          ...documentVerificationMethods,
+          ...(kemKeypair && documentKemKey === undefined
+            ? { atproto_kem: kemKeypair.did() }
+            : {}),
+        };
+
+    const operationSigningKey = getOwnString(verificationMethods, 'atproto');
+    if (signingKeypair && operationSigningKey !== signingKeypair.did()) {
+      return jsonError(400, 'InvalidRequest', 'Incorrect signing key');
+    }
+
+    const operationKemKey = getOwnString(verificationMethods, 'atproto_kem');
+    if (kemKeypair) {
+      if (operationKemKey === undefined) {
+        return jsonError(
+          400,
+          'IncorrectKemKey',
+          'Operation would remove the KEM key',
+        );
+      }
+      if (operationKemKey !== kemKeypair.did()) {
+        return jsonError(400, 'IncorrectKemKey', 'Incorrect KEM key');
+      }
+    } else if (operationKemKey !== undefined) {
+      return jsonError(400, 'IncorrectKemKey', 'Incorrect KEM key');
+    }
+
+    const baseServices = parsedBody.services ?? documentData.services ?? {};
+    const existingPdsService = Object.hasOwn(baseServices, 'atproto_pds')
+      ? baseServices.atproto_pds
+      : undefined;
+    if (!existingPdsService || typeof existingPdsService !== 'object') {
+      return jsonError(
+        400,
+        'InvalidRequest',
+        'Missing atproto_pds service in PLC operation',
+      );
+    }
+
+    const services: Record<string, PlcServiceInput> = {
+      ...baseServices,
+      atproto_pds: {
+        ...existingPdsService,
+        type: existingPdsService.type || 'AtprotoPersonalDataServer',
+      },
     };
-    const doc = (await dataResponse.json()) as PlcDoc;
 
-    const rotationKeys = body.rotationKeys ?? doc.rotationKeys ?? [];
-    const alsoKnownAs = body.alsoKnownAs ?? doc.alsoKnownAs ?? [];
-    const verificationMethods = body.verificationMethods ?? doc.verificationMethods ?? {};
-    const services = (body.services ?? doc.services ?? {}) as Record<
-      string,
-      { type?: string; endpoint?: string }
-    >;
-
-    const pdsService = services.atproto_pds;
-    if (!pdsService || typeof pdsService !== 'object') {
-      return jsonErr(400, 'InvalidRequest', 'Missing atproto_pds service in PLC operation');
-    }
-    if (!pdsService.type) {
-      pdsService.type = 'AtprotoPersonalDataServer';
-    }
-
-    const unsignedOp = {
-      type: 'plc_operation',
-      rotationKeys,
-      verificationMethods,
-      alsoKnownAs,
-      services,
-      prev: prevCid.toString(),
-    } as Record<string, unknown>;
-
-    const bytes = dagCbor.encode(unsignedOp);
-    const sig = await signer.sign(bytes);
-    const sigB64 = u8a.toString(sig, 'base64url');
-    const operation = { ...unsignedOp, sig: sigB64 };
-
-    const signerDid = (await (await import('@atproto/crypto')).Secp256k1Keypair.import(privHex)).did();
+    const signerDid = rotationKeypair.did();
     if (!rotationKeys.includes(signerDid)) {
-      return jsonErr(
+      return jsonError(
         400,
         'RotationKeyMismatch',
         `Configured PDS_PLC_ROTATION_KEY (${signerDid}) is not present in PLC rotationKeys. Update PLC or your configuration.`,
       );
     }
 
+    const unsignedOperation = {
+      type: 'plc_operation',
+      rotationKeys,
+      verificationMethods,
+      alsoKnownAs,
+      services,
+      prev: previousCid.toString(),
+    };
+
+    const encodedBytes = dagCbor.encode(unsignedOperation);
+    const signature = await rotationKeypair.sign(encodedBytes);
+    const signatureBase64Url = uint8arrays.toString(signature, 'base64url');
+    const operation = { ...unsignedOperation, sig: signatureBase64Url };
+
     return new Response(JSON.stringify({ operation }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
   } catch (error) {
-    console.error('signPlcOperation error:', error);
-    const message = error instanceof Error ? error.message : 'Failed to sign PLC operation';
-    return jsonErr(500, 'InternalServerError', message);
+    if (error instanceof XRPCError) {
+      return error.toResponse();
+    }
+    logger.error('sign_plc_operation_failed', {
+      error: errorMessage(error),
+    });
+    return jsonError(500, 'InternalServerError', 'Failed to sign PLC operation');
   }
-}
-
-function jsonErr(status: number, error: string, message: string) {
-  return new Response(
-    JSON.stringify({ error, message }),
-    { status, headers: { 'Content-Type': 'application/json' } }
-  );
 }

@@ -30,6 +30,7 @@ export type Env = {
   PDS_ACCESS_TTL_SEC?: string;
   PDS_REFRESH_TTL_SEC?: string;
   REPO_SIGNING_KEY?: string | SecretsStoreSecret;
+  REPO_KEM_KEY?: string | SecretsStoreSecret;
   PDS_PLC_ROTATION_KEY?: string | SecretsStoreSecret;
   PDS_RATE_LIMIT_PER_MIN?: string;
   PDS_MAX_JSON_BYTES?: string;

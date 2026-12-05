@@ -1,64 +1,27 @@
 import { defineMiddleware, sequence } from 'astro/middleware';
 import { env as cloudflareEnv } from 'cloudflare:workers';
 import type { Env } from './env';
+import { ensureMutableResponse, handleCorsMiddleware } from './lib/cors';
 import { resolveEnvSecrets } from './lib/secrets';
 
-// Response.redirect() (and a few other constructors) returns a Response whose
-// headers are immutable. Re-wrap into a fresh Response so downstream middleware
-// can attach CORS / X-Request-ID without throwing "Can't modify immutable
-// headers" at the Workers runtime.
-function ensureMutableResponse(response: Response): Response {
-  return new Response(response.body, response);
-}
-
-const cors = defineMiddleware(async ({ request }, next) => {
-  // Match atproto CORS implementation: use wildcard for public endpoints
-  // https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Access-Control-Allow-Origin
-  // For requests without credentials, "*" can be specified as a wildcard
-  // This is safer than reflecting the request origin and matches atproto standard
-
-  if (request.method === 'OPTIONS') {
-    // CORS preflight - match atproto PDS implementation
-    const headers = new Headers({
-      'Access-Control-Allow-Origin': '*',
-      // Use wildcard for methods (atproto standard)
-      'Access-Control-Allow-Methods': '*',
-      // Use wildcard for headers to allow atproto-accept-labelers and other custom headers
-      'Access-Control-Allow-Headers': '*',
-      // Match atproto: 1 day max-age for CORS preflight cache
-      'Access-Control-Max-Age': '86400',
-    });
-    return new Response(null, { status: 204, headers });
-  }
-
-  // Defense-in-depth: catch any thrown error from downstream so the browser
-  // sees a real response (with CORS headers) instead of a bare CF 500 that
-  // surfaces as a CORS failure. The error gets logged downstream before it
-  // reaches us here.
-  let response: Response;
-  try {
-    response = ensureMutableResponse(await next());
-  } catch (error) {
-    response = new Response(
-      JSON.stringify({
-        error: 'InternalError',
-        message: error instanceof Error ? error.message : 'Internal server error',
-      }),
-      { status: 500, headers: { 'Content-Type': 'application/json' } },
-    );
-  }
-
-  // Set CORS headers on all responses (atproto standard)
-  response.headers.set('Access-Control-Allow-Origin', '*');
-
-  // Expose DPoP-Nonce header for OAuth clients (atproto standard)
-  // This allows clients to read the DPoP-Nonce header from responses
-  const dpopNonce = response.headers.get('DPoP-Nonce');
-  if (dpopNonce) {
-    response.headers.set('Access-Control-Expose-Headers', 'DPoP-Nonce');
-  }
-
-  return response;
+const cors = defineMiddleware(async ({ request, locals }, next) => {
+  return handleCorsMiddleware(request, next, (error) => {
+    const requestId = (locals as { requestId?: string }).requestId;
+    if (requestId) {
+      // Already logged by the downstream logger middleware before rethrowing.
+      return;
+    }
+    const url = new URL(request.url);
+    console.log(JSON.stringify({
+      level: 'error',
+      type: 'request',
+      method: request.method,
+      path: url.pathname,
+      error: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : undefined,
+      timestamp: new Date().toISOString(),
+    }));
+  });
 });
 
 // Astro v6 removed `Astro.locals.runtime.env` (the @astrojs/cloudflare getter

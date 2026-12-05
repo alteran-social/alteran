@@ -1,4 +1,11 @@
 import { AuthScope, isBearerAccessScope, type BearerAccessScope } from '../auth-scope';
+import { lexiconMethodIn } from '../privileged-method';
+import {
+  SPACE_PROTECTED_METHOD_PREFIXES,
+  isProtectedSpaceMethod,
+} from '../space-protected-methods';
+
+export { SPACE_PROTECTED_METHOD_PREFIXES, isProtectedSpaceMethod };
 
 export const TAKENDOWN_SCOPE: BearerAccessScope = AuthScope.Takendown;
 
@@ -25,6 +32,11 @@ export const PROTECTED_METHODS: ReadonlySet<string> = new Set([
   'com.atproto.server.revokeAppPassword',
   'com.atproto.server.updateEmail',
 ]);
+
+export function isProtectedMethod(lexiconMethod: string): boolean {
+  return lexiconMethodIn(PROTECTED_METHODS, lexiconMethod) ||
+    isProtectedSpaceMethod(lexiconMethod);
+}
 
 export function resolveAuthScope(scope: unknown): BearerAccessScope | null {
   return isBearerAccessScope(scope) ? scope : null;

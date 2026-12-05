@@ -84,6 +84,7 @@ export const blob_ref = sqliteTable('blob', {
   mime: text('mime').notNull(),
   size: integer('size').notNull(),
   uploadedAt: integer('uploaded_at', { mode: 'number' }).notNull().default(0),
+  publicEligible: integer('public_eligible', { mode: 'number' }).notNull().default(1),
 }, (table) => ({
   pk: primaryKey({ columns: [table.did, table.cid] }),
   keyIdx: index('blob_key_idx').on(table.key),
@@ -165,7 +166,25 @@ export const app_password = sqliteTable('app_password', {
   didIdx: index('app_password_did_idx').on(table.did),
 }));
 
+export const rate_limit = sqliteTable(
+  'rate_limit',
+  {
+    bucket: text('bucket').notNull(),
+    key: text('key').notNull(),
+    windowStart: integer('window_start', { mode: 'number' }).notNull(),
+    count: integer('count', { mode: 'number' }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.bucket, table.key, table.windowStart] }),
+    index('rate_limit_window_start_idx').on(table.windowStart),
+  ],
+);
+
 export type AppPasswordRow = typeof app_password.$inferSelect;
+export type RateLimitRow = typeof rate_limit.$inferSelect;
 
 export type RecordRow = typeof record.$inferSelect;
 export type NewRecordRow = typeof record.$inferInsert;
+
+export * from './space-schema';
+export * from './space-ops-schema';

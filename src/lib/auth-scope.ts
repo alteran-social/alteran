@@ -1,6 +1,7 @@
 import { isValidNsid } from '@atproto/syntax';
 import { mimeMatches } from './mime';
 import { isChatMethod, isPrivilegedMethod, lexiconMethodIn } from './privileged-method';
+import { isProtectedSpaceMethod } from './space-protected-methods';
 
 export const AuthScope = {
   Access: 'com.atproto.access',
@@ -219,6 +220,11 @@ export function canUploadBlob(access: AuthAccessContext, mimeType: string): bool
   return parts.some((part) => oauthPermissionAllowsBlob(part, mimeType));
 }
 
+export function isTransitionGenericBlockedRpc(lexiconMethod: string): boolean {
+  return lexiconMethodIn(TRANSITION_GENERIC_BLOCKED_RPC, lexiconMethod) ||
+    isProtectedSpaceMethod(lexiconMethod);
+}
+
 export function canMakeRpcCall(
   access: AuthAccessContext,
   lxm: string | null | undefined,
@@ -227,16 +233,18 @@ export function canMakeRpcCall(
   if (access.isTakendown || access.isSignupQueued) return false;
   if (access.isFullAccess) return true;
   if (access.isAppPassword) {
+    if (!lxm || isProtectedSpaceMethod(lxm)) return false;
     return access.isPrivileged || !isPrivilegedAppPasswordMethod(lxm);
   }
   if (!access.isOAuth || !lxm || !aud) return false;
+  if (isProtectedSpaceMethod(lxm)) return false;
   const parts = oauthScopeParts(access.scope);
   if (!parts) return false;
   if (oauthScopeAllowsTransitionChat(access.scope) && isChatRpc(lxm)) return true;
   if (
     parts.includes(OAUTH_TRANSITION_GENERIC) &&
     !isChatRpc(lxm) &&
-    !lexiconMethodIn(TRANSITION_GENERIC_BLOCKED_RPC, lxm)
+    !isTransitionGenericBlockedRpc(lxm)
   ) return true;
   return parts.some((part) => oauthPermissionAllowsRpc(part, lxm, aud));
 }

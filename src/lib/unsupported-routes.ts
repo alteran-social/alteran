@@ -1,6 +1,7 @@
 const SINGLE_USER_UNSUPPORTED_ROUTES: ReadonlySet<string> = new Set([
   'com.atproto.server.createAccount',
   'com.atproto.server.reserveSigningKey',
+  'com.atproto.server.reserveKemKey',
   'com.atproto.server.createInviteCode',
   'com.atproto.server.createInviteCodes',
   'com.atproto.server.getAccountInviteCodes',

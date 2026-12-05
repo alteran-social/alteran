@@ -2,10 +2,10 @@ import type { Env } from '../../env';
 import { authErrorResponse, authenticateRequest, unauthorized, type AuthContext } from '../auth';
 import { canMakeRpcCall, canUseAppPasswordLevelAccess } from '../auth-scope';
 import { InvalidProxyHeader } from '../errors';
-import { isPrivilegedMethod, lexiconMethodIn } from '../privileged-method';
+import { isPrivilegedMethod } from '../privileged-method';
 import {
   PRIVILEGED_SCOPES,
-  PROTECTED_METHODS,
+  isProtectedMethod,
   resolveAuthScope,
 } from './auth-policy';
 import { resolveProxyTargetWithRegistry } from './did-resolver';
@@ -93,7 +93,7 @@ export async function proxyAppView({
     });
   }
 
-  if (lexiconMethodIn(PROTECTED_METHODS, lxm)) {
+  if (isProtectedMethod(lxm)) {
     return new Response(
       JSON.stringify({ error: 'InvalidToken', message: 'method cannot be proxied' }),
       { status: 400, headers: { 'Content-Type': 'application/json' } },

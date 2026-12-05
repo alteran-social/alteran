@@ -2,6 +2,7 @@ import type { Env } from '../env';
 import { AuthTokenExpiredError, expiredToken } from './auth-errors';
 import { verifyJwt, type JwtClaims } from './jwt';
 import { handleResourceAuthError, verifyResourceRequestHybrid } from './oauth/resource';
+import { getRuntimeString, resolveSecret } from './secrets';
 import { bearerToken } from './util';
 import { getAccountState } from '../db/dal';
 import {
@@ -14,16 +15,22 @@ import {
   type AuthAccountStatus,
 } from './auth-scope';
 
-export interface AuthContext {
-  token: string;
-  claims: JwtClaims;
-  access: AuthAccessContext;
-}
+export type AuthContext = {
+  readonly token: string;
+  readonly claims: JwtClaims;
+  readonly access: AuthAccessContext;
+};
 
 function authScheme(request: Request): string | null {
   const auth = request.headers.get('authorization');
   const match = auth?.match(/^(\S+)\s+(.+)$/);
   return match?.[1]?.toLowerCase() ?? null;
+}
+
+async function resolveConfiguredPdsDid(environment: Env): Promise<string> {
+  const resolved = await resolveSecret(environment.PDS_DID);
+  if (resolved) return resolved;
+  return (await getRuntimeString(environment, 'PDS_DID', '')) ?? '';
 }
 
 export async function isAuthorized(request: Request, env: Env): Promise<boolean> {
@@ -46,6 +53,8 @@ export async function authenticateRequest(request: Request, env: Env): Promise<A
   if (authScheme(request) === 'dpop') {
     const result = await verifyResourceRequestHybrid(env, request);
     if (!result) return null;
+    const configuredDid = await resolveConfiguredPdsDid(env);
+    if (!configuredDid || result.did !== configuredDid) return null;
     const access = await withResolvedAccountStatus(
       env,
       result.did,
@@ -57,16 +66,16 @@ export async function authenticateRequest(request: Request, env: Env): Promise<A
         sub: result.did,
         scope: result.scope,
         t: 'access',
-      } as JwtClaims,
+      },
       access,
     };
   }
 
   const token = bearerToken(request);
   if (!token) return null;
-  let ver;
+  let verified: Awaited<ReturnType<typeof verifyJwt>>;
   try {
-    ver = await verifyJwt(env, token);
+    verified = await verifyJwt(env, token);
   } catch (error) {
     if (error instanceof AuthTokenExpiredError) {
       throw error;
@@ -74,10 +83,12 @@ export async function authenticateRequest(request: Request, env: Env): Promise<A
     console.error('JWT verification error:', error);
     return null;
   }
-  if (!ver || !ver.valid) return null;
-  const claims = ver.payload as JwtClaims;
+  if (!verified || !verified.valid) return null;
+  const claims = verified.payload;
   if (claims.t !== 'access') return null;
   if (!isBearerAccessScope(claims.scope)) return null;
+  const configuredDid = await resolveConfiguredPdsDid(env);
+  if (!configuredDid || claims.sub !== configuredDid) return null;
   const access = await withResolvedAccountStatus(
     env,
     claims.sub,

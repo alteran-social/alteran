@@ -1,6 +1,8 @@
 import { handle } from '@astrojs/cloudflare/handler';
 import { seed } from '../db/seed';
 import { validateConfigOrThrow } from '../lib/config';
+import { createCorsPreflightResponse } from '../lib/cors';
+import { isLocalDebugAllowed } from '../lib/local-debug';
 import { resolveEnvSecrets } from '../lib/secrets';
 import { notifyRelaysIfNeeded } from '../lib/relay';
 import { normalizePdsRequestForAstro } from './normalize-request';
@@ -59,13 +61,9 @@ export function createPdsFetchHandler(): PdsFetchHandler {
     // Short-circuit CORS preflight at the worker entrypoint to avoid
     // adapter/method routing mismatches causing 500s on OPTIONS.
     if (request.method === 'OPTIONS') {
-      const headers = new Headers({
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': '*',
-        'Access-Control-Allow-Headers': '*',
-        'Access-Control-Max-Age': '86400',
-      });
-      return new Response(null, { status: 204, headers }) as unknown as WorkersResponse;
+      return createCorsPreflightResponse(
+        request as unknown as Request,
+      ) as unknown as WorkersResponse;
     }
 
     await seed(resolvedEnv.ALTERAN_DB, resolvedEnv.PDS_DID as string);
@@ -88,22 +86,33 @@ export function createPdsFetchHandler(): PdsFetchHandler {
 
     const url = new URL(request.url);
 
-    // Lightweight debug endpoint for Sequencer metrics
-    if (url.pathname === '/debug/sequencer' && request.method === 'GET') {
-      try {
-        if (!('ALTERAN_SEQUENCER' in resolvedEnv) || !resolvedEnv.ALTERAN_SEQUENCER) {
-          return new Response('Sequencer not configured', { status: 503 }) as unknown as WorkersResponse;
+    // Lightweight debug endpoint for Sequencer metrics (local dev only)
+    if (url.pathname === '/debug/sequencer') {
+      if (!isLocalDebugAllowed(resolvedEnv, request as unknown as Request)) {
+        return new Response('Not Found', { status: 404 }) as unknown as WorkersResponse;
+      }
+      if (request.method === 'GET') {
+        try {
+          if (!resolvedEnv.ALTERAN_SEQUENCER) {
+            return new Response('Sequencer not configured', { status: 503 }) as unknown as WorkersResponse;
+          }
+          const id = resolvedEnv.ALTERAN_SEQUENCER.idFromName('default');
+          const stub = resolvedEnv.ALTERAN_SEQUENCER.get(id);
+          const proxyRequest = new Request(new URL('/metrics', request.url).toString(), { method: 'GET' });
+          const response = await stub.fetch(
+            proxyRequest as unknown as Parameters<typeof stub.fetch>[0],
+          );
+          // Pass through JSON
+          const headers = new Headers(response.headers);
+          headers.set('Content-Type', 'application/json');
+          return new Response(await response.text(), { status: response.status, headers }) as unknown as WorkersResponse;
+        } catch (error) {
+          console.error('Failed to fetch sequencer metrics:', error);
+          return new Response(
+            JSON.stringify({ error: 'InternalError', message: 'Failed to fetch sequencer metrics' }),
+            { status: 500, headers: { 'Content-Type': 'application/json' } },
+          ) as unknown as WorkersResponse;
         }
-        const id = (resolvedEnv as any).ALTERAN_SEQUENCER.idFromName('default');
-        const stub = (resolvedEnv as any).ALTERAN_SEQUENCER.get(id);
-        const proxyRequest = new Request(new URL('/metrics', request.url).toString(), { method: 'GET' });
-        const response = await stub.fetch(proxyRequest as any);
-        // Pass through JSON
-        const headers = new Headers(response.headers);
-        headers.set('Content-Type', 'application/json');
-        return new Response(await response.text(), { status: response.status, headers }) as unknown as WorkersResponse;
-      } catch (error) {
-        return new Response(JSON.stringify({ error: 'InternalError', message: 'Failed to fetch sequencer metrics' }), { status: 500, headers: { 'Content-Type': 'application/json' } }) as unknown as WorkersResponse;
       }
     }
     if (url.pathname === '/xrpc/com.atproto.sync.subscribeRepos') {

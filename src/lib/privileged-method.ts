@@ -5,7 +5,7 @@ const CREATE_ACCOUNT_METHOD = 'com.atproto.server.createaccount';
 // methods case-insensitively (LxmPrefix / LxmSet). Folding here stops a
 // mixed-case method from skipping the privileged or protected gate.
 export function normalizeLexiconMethod(lexiconMethod: string): string {
-  return lexiconMethod.toLowerCase();
+  return lexiconMethod.trim().toLowerCase();
 }
 
 export function isChatMethod(lexiconMethod: string): boolean {
