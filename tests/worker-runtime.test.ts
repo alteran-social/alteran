@@ -76,4 +76,28 @@ describe('normalizePdsRequestForAstro', () => {
 
     expect(normalized.headers.get('origin')).toBe('https://rawkode.dev');
   });
+
+  it('preserves streaming ReadableStream STAR POST bodies without duplex errors', async () => {
+    const bodyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('star-chunk-1-'));
+        controller.enqueue(new TextEncoder().encode('star-chunk-2'));
+        controller.close();
+      },
+    });
+    const request = new Request('https://rawkode.dev/xrpc/com.atproto.space.sync.putRepo', {
+      method: 'POST',
+      headers: { 'content-type': 'application/vnd.dasl.star' },
+      body: bodyStream,
+      duplex: 'half',
+    } as RequestInit & { duplex: 'half' });
+
+    const normalized = normalizePdsRequestForAstro(
+      request as unknown as Parameters<typeof normalizePdsRequestForAstro>[0],
+    ) as unknown as Request;
+
+    expect(normalized.headers.get('origin')).toBe('https://rawkode.dev');
+    expect(normalized.headers.get('content-type')).toBe('application/vnd.dasl.star');
+    expect(await normalized.text()).toBe('star-chunk-1-star-chunk-2');
+  });
 });

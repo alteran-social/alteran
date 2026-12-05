@@ -6,6 +6,75 @@ import type { Env } from "../../src/env";
 
 const MIGRATIONS_DIR = join(import.meta.dirname, "..", "..", "migrations");
 
+// Cloudflare D1's exec() splits input on newlines, so multiline statements
+// must be flattened to a single line. Strip SQL comments outside quoted
+// literals first so `--` comments do not swallow subsequent SQL clauses.
+export function normalizeMigrationStatement(sql: string): string {
+  let normalized = "";
+  let index = 0;
+  let activeQuote: string | null = null;
+
+  while (index < sql.length) {
+    const character = sql[index];
+    const nextCharacter = sql[index + 1];
+
+    if (activeQuote !== null) {
+      normalized += character;
+      if (character === activeQuote) {
+        if (nextCharacter === activeQuote) {
+          normalized += nextCharacter;
+          index += 2;
+          continue;
+        }
+        activeQuote = null;
+      }
+      index += 1;
+      continue;
+    }
+
+    if (character === "'" || character === '"' || character === "`") {
+      activeQuote = character;
+      normalized += character;
+      index += 1;
+      continue;
+    }
+
+    if (character === "-" && nextCharacter === "-") {
+      index += 2;
+      while (index < sql.length && sql[index] !== "\n") {
+        index += 1;
+      }
+      continue;
+    }
+
+    if (character === "/" && nextCharacter === "*") {
+      index += 2;
+      while (
+        index < sql.length &&
+        !(sql[index] === "*" && sql[index + 1] === "/")
+      ) {
+        index += 1;
+      }
+      if (index < sql.length) {
+        index += 2;
+      }
+      normalized += " ";
+      continue;
+    }
+
+    if (character === "\r" || character === "\n") {
+      normalized += " ";
+      index += 1;
+      continue;
+    }
+
+    normalized += character;
+    index += 1;
+  }
+
+  return normalized.trim();
+}
+
 // Drizzle separates statements with a literal "--> statement-breakpoint"
 // sentinel. D1's exec() accepts a multi-statement string, but the in-memory
 // runtime is happier when we feed statements one at a time.
@@ -17,8 +86,8 @@ function loadMigrationStatements(): string[] {
   for (const file of files) {
     const sql = readFileSync(join(MIGRATIONS_DIR, file), "utf8");
     for (const chunk of sql.split("--> statement-breakpoint")) {
-      const trimmed = chunk.trim();
-      if (trimmed) statements.push(trimmed);
+      const normalized = normalizeMigrationStatement(chunk);
+      if (normalized) statements.push(normalized);
     }
   }
   return statements;
@@ -26,7 +95,7 @@ function loadMigrationStatements(): string[] {
 
 async function applyMigrations(database: D1Database): Promise<void> {
   for (const statement of loadMigrationStatements()) {
-    await database.exec(statement.replace(/\n/g, " "));
+    await database.exec(statement);
   }
 }
 
