@@ -44,13 +44,18 @@
     "pds:test-create-session": "deno run -A scripts/test-create-session.ts",
     "iac:plan": "deno run -A npm:alchemy plan iac/alchemy.run.ts",
     "iac:deploy": "deno run -A npm:alchemy deploy iac/alchemy.run.ts",
-    "iac:destroy": "deno run -A npm:alchemy destroy iac/alchemy.run.ts"
+    "iac:destroy": "deno run -A npm:alchemy destroy iac/alchemy.run.ts",
+    "quint:check": "deno run -A scripts/quint.ts check",
+    "quint:test": "deno run -A scripts/quint.ts test",
+    "quint:verify": "deno run -A scripts/quint.ts verify",
+    "quint:mutate": "deno run -A scripts/quint.ts mutate"
   },
   "exclude": [
     "dist",
     "node_modules",
     ".astro",
     ".wrangler",
+    "_apalache-out",
     "atproto",
     "social-app",
     "atproto-website"

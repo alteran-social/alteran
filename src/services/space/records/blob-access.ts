@@ -1,18 +1,28 @@
 import { type Cid, type TypedBlobRef, toBase64 } from '@atproto/lex-data';
-import type { DidString, SpaceRefString } from '@atproto/syntax';
+import { type DidString, SpaceRef, type SpaceRefString } from '@atproto/syntax';
 import type { Env } from '../../../env';
 import { type AuthAccessContext, canAccessSpace } from '../../../lib/auth-scope';
 import { Forbidden, XRPCError } from '../../../lib/errors';
+import { parseSpaceScope } from '../../../lib/oauth/space-scope';
 import { BlobNotFound } from '../../../lib/space/errors';
 import { tryParseSpaceRef } from '../../../lib/space/uri';
 
 import { MAX_IN_CLAUSE_PARAMETERS, chunkArray } from './store-batch';
+
+export type CrossSpaceBlobPolicy =
+  | { readonly tag: 'unrestricted' }
+  | {
+      readonly tag: 'bounded';
+      readonly access: AuthAccessContext;
+      readonly allowedSourceSpaces: readonly string[];
+    };
 
 export type ResolvedSpaceBlobReference = {
   readonly cid: string;
   readonly key: string;
   readonly mimeType: string;
   readonly size: number;
+  readonly crossSpacePolicy?: CrossSpaceBlobPolicy;
 };
 
 type StoredBlobRow = {
@@ -45,6 +55,111 @@ function canCallerReadOtherSpace(
   );
 }
 
+export function resolveCrossSpaceBlobPolicy(
+  access: AuthAccessContext | undefined,
+  targetSpace: SpaceRefString,
+  observedAuthorizedSpaces: readonly string[] = [],
+): CrossSpaceBlobPolicy {
+  if (!access || access.isFullAccess) {
+    return { tag: 'unrestricted' };
+  }
+
+  const allowedSpaces = new Set<string>([targetSpace]);
+  const canReadViaOAuth =
+    access.isOAuth &&
+    !access.isSignupQueued &&
+    !access.isTakendown &&
+    access.accountStatus !== 'suspended' &&
+    access.accountStatus !== 'deleted';
+
+  if (canReadViaOAuth) {
+    for (const scopePart of access.scope.split(/\s+/).filter(Boolean)) {
+      const parsed = parseSpaceScope(scopePart);
+      if (parsed === null || parsed.authority === 'self') {
+        continue;
+      }
+      const grantsRead =
+        parsed.action.includes('read') || parsed.action.includes('read_self');
+      if (!grantsRead) {
+        continue;
+      }
+      if (
+        parsed.authority === '*' &&
+        parsed.spaceType === '*' &&
+        parsed.skey === '*'
+      ) {
+        return { tag: 'unrestricted' };
+      }
+      if (
+        parsed.authority !== '*' &&
+        parsed.spaceType !== '*' &&
+        parsed.skey !== '*'
+      ) {
+        allowedSpaces.add(
+          new SpaceRef(parsed.authority, parsed.spaceType, parsed.skey).toString(),
+        );
+      }
+    }
+  }
+
+  for (const observedSpace of observedAuthorizedSpaces) {
+    if (canCallerReadOtherSpace(access, observedSpace)) {
+      allowedSpaces.add(observedSpace);
+    }
+  }
+
+  return {
+    tag: 'bounded',
+    access,
+    allowedSourceSpaces: Array.from(allowedSpaces).sort(),
+  };
+}
+
+export function buildCrossSpaceBlobSqlGuard(input: {
+  readonly did: DidString;
+  readonly allowedSourceSpaces: readonly string[];
+  readonly blobCidSource:
+    | { readonly tag: 'jsonArray'; readonly blobCidsJson: string }
+    | { readonly tag: 'importStaging'; readonly importId: string };
+}): {
+  readonly clause: string;
+  readonly parameters: readonly unknown[];
+} {
+  const allowedSpacesJson = JSON.stringify(input.allowedSourceSpaces);
+  const cidSubquery =
+    input.blobCidSource.tag === 'jsonArray'
+      ? 'SELECT value FROM json_each(?)'
+      : 'SELECT DISTINCT blob_cid FROM space_import_blob_staging WHERE import_id = ?';
+  const cidParameter =
+    input.blobCidSource.tag === 'jsonArray'
+      ? input.blobCidSource.blobCidsJson
+      : input.blobCidSource.importId;
+
+  return {
+    clause: `NOT EXISTS (
+      SELECT 1
+      FROM space_record_blob other_link
+      WHERE other_link.did = ?
+        AND other_link.blob_cid IN (${cidSubquery})
+        AND other_link.space NOT IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS (
+          SELECT 1
+          FROM blob_usage public_usage
+          WHERE public_usage.did = other_link.did
+            AND public_usage.cid = other_link.blob_cid
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM space_record_blob allowed_link
+          WHERE allowed_link.did = other_link.did
+            AND allowed_link.blob_cid = other_link.blob_cid
+            AND allowed_link.space IN (SELECT value FROM json_each(?))
+        )
+    )`,
+    parameters: [input.did, cidParameter, allowedSpacesJson, allowedSpacesJson],
+  };
+}
+
 export async function assertCrossSpaceBlobLinksAllowed(
   environment: Env,
   input: {
@@ -55,12 +170,16 @@ export async function assertCrossSpaceBlobLinksAllowed(
     readonly onDenied: 'notFound' | 'forbidden';
     readonly signal?: AbortSignal;
   },
-): Promise<void> {
+): Promise<CrossSpaceBlobPolicy> {
   const access = input.access;
-  if (!access || access.isFullAccess || input.blobCids.length === 0) {
-    return;
+  if (!access || access.isFullAccess) {
+    return { tag: 'unrestricted' };
+  }
+  if (input.blobCids.length === 0) {
+    return resolveCrossSpaceBlobPolicy(access, input.targetSpace);
   }
 
+  const authorizedObservedSpaces = new Set<string>();
   const uniqueCids = Array.from(new Set(input.blobCids));
   for (const cidChunk of chunkArray(uniqueCids, MAX_IN_CLAUSE_PARAMETERS)) {
     input.signal?.throwIfAborted();
@@ -93,14 +212,18 @@ export async function assertCrossSpaceBlobLinksAllowed(
     }
 
     for (const [blobCid, linkedSpaces] of linkedSpacesByCid.entries()) {
+      const authorizedSpacesForBlob = linkedSpaces.filter((otherSpace) =>
+        canCallerReadOtherSpace(access, otherSpace),
+      );
+      for (const authorizedSpace of authorizedSpacesForBlob) {
+        authorizedObservedSpaces.add(authorizedSpace);
+      }
+
       if (publicCids.has(blobCid) || linkedSpaces.includes(input.targetSpace)) {
         continue;
       }
 
-      const hasAuthorizedSourceSpace = linkedSpaces.some((otherSpace) =>
-        canCallerReadOtherSpace(access, otherSpace),
-      );
-      if (hasAuthorizedSourceSpace) {
+      if (authorizedSpacesForBlob.length > 0) {
         continue;
       }
 
@@ -112,6 +235,12 @@ export async function assertCrossSpaceBlobLinksAllowed(
       throw new BlobNotFound(`Could not find blob: ${blobCid}`);
     }
   }
+
+  return resolveCrossSpaceBlobPolicy(
+    access,
+    input.targetSpace,
+    Array.from(authorizedObservedSpaces),
+  );
 }
 
 export async function assertCrossSpaceBlobLinkAllowed(
@@ -124,8 +253,8 @@ export async function assertCrossSpaceBlobLinkAllowed(
     readonly onDenied: 'notFound' | 'forbidden';
     readonly signal?: AbortSignal;
   },
-): Promise<void> {
-  await assertCrossSpaceBlobLinksAllowed(environment, {
+): Promise<CrossSpaceBlobPolicy> {
+  return assertCrossSpaceBlobLinksAllowed(environment, {
     did: input.did,
     targetSpace: input.targetSpace,
     blobCids: [input.blobCid],
@@ -151,6 +280,7 @@ export async function verifyAndResolveSpaceBlobs(
 
   const resolvedByCid = new Map<string, ResolvedSpaceBlobReference>();
   const storedByCid = new Map<string, StoredBlobRow>();
+  const policyByCid = new Map<string, CrossSpaceBlobPolicy>();
 
   for (const blob of input.blobs) {
     input.signal?.throwIfAborted();
@@ -172,7 +302,7 @@ export async function verifyAndResolveSpaceBlobs(
         throw new BlobNotFound(`Could not find blob: ${blobCid}`);
       }
 
-      await assertCrossSpaceBlobLinkAllowed(environment, {
+      const crossSpacePolicy = await assertCrossSpaceBlobLinkAllowed(environment, {
         did: input.did,
         targetSpace: input.space,
         blobCid,
@@ -183,6 +313,7 @@ export async function verifyAndResolveSpaceBlobs(
 
       stored = row;
       storedByCid.set(blobCid, row);
+      policyByCid.set(blobCid, crossSpacePolicy);
     }
 
     if (stored.mime !== blob.mimeType) {
@@ -211,6 +342,7 @@ export async function verifyAndResolveSpaceBlobs(
         key: stored.key,
         mimeType: stored.mime,
         size: Number(stored.size),
+        crossSpacePolicy: policyByCid.get(blobCid),
       });
     }
   }

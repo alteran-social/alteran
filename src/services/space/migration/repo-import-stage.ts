@@ -1,15 +1,21 @@
-import { type CborCid, toBase64 } from '@atproto/lex-data';
+import { toBase64 } from '@atproto/lex-data';
 import { RepoCommit } from '@atproto/space';
 import type { DidString, NsidString, RecordKeyString, SpaceAtUriString, SpaceRef, SpaceRefString } from '@atproto/syntax';
 import type { D1PreparedStatement } from '@cloudflare/workers-types';
 import type { Env } from '../../../env';
 import type { AuthAccessContext } from '../../../lib/auth-scope';
+import { SpaceConflictError, SpaceNotFound } from '../../../lib/space/errors';
+import { buildMemberSnapshotGuard } from '../lifecycle/update-batch';
 import {
-  SpaceConflictError,
-  SpaceNotFound,
-} from '../../../lib/space/errors';
+  type SnapshotMemberRow,
+  preparePolicyUpdateWritesFromSnapshot,
+  serializeMemberSnapshotDigest,
+} from '../lifecycle/update-writes';
+import { areMembersPublished, normalizeSpacePolicy } from '../policies/policy';
 import {
+  type CrossSpaceBlobPolicy,
   assertCrossSpaceBlobLinksAllowed,
+  buildCrossSpaceBlobSqlGuard,
 } from '../records/blob-access';
 import {
   MAX_IN_CLAUSE_PARAMETERS,
@@ -17,7 +23,7 @@ import {
   extractChangedRows,
 } from '../records/store-batch';
 import { nextTidAfter } from '../records/tid';
-import { PUBLISHED_COLLECTIONS } from '../records/validation';
+import { PUBLISHED_COLLECTIONS, type PreparedSpaceWrite } from '../records/validation';
 
 const MAX_STAGING_ROWS_PER_STATEMENT = 10;
 const MAX_STAGING_STATEMENTS_PER_BATCH = 25;
@@ -34,11 +40,6 @@ export type StagedImportRecordRow = {
   readonly valueBase64: string;
 };
 
-export type PreparedAuthorityImportRecord = {
-  readonly row: StagedImportRecordRow;
-  readonly cid: CborCid;
-};
-
 export type StagedImportBlobRow = {
   readonly did: DidString;
   readonly blobCid: string;
@@ -47,23 +48,16 @@ export type StagedImportBlobRow = {
   readonly space: SpaceRefString;
 };
 
-type ExistingBlobKeyRow = {
-  readonly cid: string;
-  readonly key: string;
+export type StageImportBlobsResult = {
+  readonly stagedBlobCount: number;
+  readonly crossSpacePolicy: CrossSpaceBlobPolicy;
 };
 
-type SpaceLookupRow = {
-  readonly uri: string;
-  readonly deleted_at: string | null;
-};
-
-type SpaceRepoRevRow = {
-  readonly rev: string | null;
-};
-
-type SpacePolicyJsonRow = {
-  readonly policy_json: string;
-};
+type ExistingBlobKeyRow = { readonly cid: string; readonly key: string };
+type SpaceLookupRow = { readonly uri: string; readonly deleted_at: string | null };
+type SpaceRepoRevRow = { readonly rev: string | null };
+type SpacePolicyJsonRow = { readonly policy_json: string };
+type CountRow = { readonly count: number };
 
 function delayMs(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -103,14 +97,8 @@ export async function flushRecordStagingChunk(
     const parameters: unknown[] = [];
     for (const row of chunk) {
       parameters.push(
-        importId,
-        row.uri,
-        row.space,
-        row.collection,
-        row.rkey,
-        row.cid,
-        row.valueBase64,
-        createdAtMs,
+        importId, row.uri, row.space, row.collection,
+        row.rkey, row.cid, row.valueBase64, createdAtMs,
       );
     }
     statements.push(
@@ -135,12 +123,22 @@ export async function verifyAndStageImportBlobs(
     readonly createdAtMs: number;
     readonly signal?: AbortSignal;
   },
-): Promise<void> {
+): Promise<StageImportBlobsResult> {
   if (input.blobRows.length === 0) {
-    return;
+    return { stagedBlobCount: 0, crossSpacePolicy: { tag: 'unrestricted' } };
   }
 
-  const uniqueCids = Array.from(new Set(input.blobRows.map((row) => row.blobCid)));
+  // Deduplicate by primary key (did, blob_cid, record_uri) so stagedBlobCount
+  // matches COUNT(*) in space_import_blob_staging even when a record repeats a CID.
+  const deduplicatedMap = new Map<string, StagedImportBlobRow>();
+  for (const row of input.blobRows) {
+    const dedupeKey = `${row.did}\0${row.blobCid}\0${row.recordUri}`;
+    if (!deduplicatedMap.has(dedupeKey)) {
+      deduplicatedMap.set(dedupeKey, row);
+    }
+  }
+  const uniqueBlobRows = Array.from(deduplicatedMap.values());
+  const uniqueCids = Array.from(new Set(uniqueBlobRows.map((row) => row.blobCid)));
   const existingBlobKeys = new Map<string, string>();
 
   for (const cidChunk of chunkArray(uniqueCids, MAX_IN_CLAUSE_PARAMETERS)) {
@@ -158,7 +156,7 @@ export async function verifyAndStageImportBlobs(
 
   // Verify cross-space isolation across ALL referenced CIDs (including CIDs
   // not yet present in `blob`) in chunked queries to block blind pre-linking.
-  await assertCrossSpaceBlobLinksAllowed(environment, {
+  const crossSpacePolicy = await assertCrossSpaceBlobLinksAllowed(environment, {
     did: input.did,
     targetSpace: input.targetSpace,
     blobCids: uniqueCids,
@@ -168,19 +166,14 @@ export async function verifyAndStageImportBlobs(
   });
 
   const statements: D1PreparedStatement[] = [];
-  for (const chunk of chunkArray(input.blobRows, MAX_STAGING_ROWS_PER_STATEMENT)) {
+  for (const chunk of chunkArray(uniqueBlobRows, MAX_STAGING_ROWS_PER_STATEMENT)) {
     const placeholders = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
     const parameters: unknown[] = [];
     for (const row of chunk) {
       const resolvedKey = existingBlobKeys.get(row.blobCid) ?? row.defaultBlobKey;
       parameters.push(
-        input.importId,
-        row.did,
-        row.blobCid,
-        row.recordUri,
-        resolvedKey,
-        row.space,
-        input.createdAtMs,
+        input.importId, row.did, row.blobCid, row.recordUri,
+        resolvedKey, row.space, input.createdAtMs,
       );
     }
     statements.push(
@@ -192,6 +185,8 @@ export async function verifyAndStageImportBlobs(
     );
   }
   await executeBoundedStatementBatches(environment, statements, input.signal);
+
+  return { stagedBlobCount: uniqueBlobRows.length, crossSpacePolicy };
 }
 
 export async function cleanupImportStaging(
@@ -208,6 +203,26 @@ export async function cleanupImportStaging(
   ]);
 }
 
+function readCountFromBatchResult(
+  result: { readonly results?: unknown[] } | undefined,
+): number {
+  const row = ((result?.results ?? []) as readonly CountRow[])[0];
+  return Number(row?.count ?? 0);
+}
+
+function toStagedRecordRow(
+  write: Exclude<PreparedSpaceWrite, { readonly action: 'delete' }>,
+): StagedImportRecordRow {
+  return {
+    uri: write.uri,
+    space: write.space,
+    collection: write.collection,
+    rkey: write.rkey,
+    cid: write.cid.toString(),
+    valueBase64: write.encodedBase64,
+  };
+}
+
 export async function commitStagedImportSwap(
   environment: Env,
   input: {
@@ -215,10 +230,10 @@ export async function commitStagedImportSwap(
     readonly did: DidString;
     readonly spaceReference: SpaceRef;
     readonly baseSetHash: Uint8Array;
+    readonly expectedRecordStagingCount: number;
+    readonly expectedBlobStagingCount: number;
+    readonly crossSpacePolicy?: CrossSpaceBlobPolicy;
     readonly createdAtMs: number;
-    readonly prepareAuthorityPublishedRecords?: () => Promise<
-      readonly PreparedAuthorityImportRecord[]
-    >;
     readonly onStagedRows?: () => void;
     readonly signal?: AbortSignal;
   },
@@ -227,22 +242,31 @@ export async function commitStagedImportSwap(
   const spaceUri = input.spaceReference.toString();
   const isAuthoritySpace = input.spaceReference.spaceDid === input.did;
   const publishedPlaceholders = PUBLISHED_COLLECTIONS.map(() => '?').join(', ');
+  const revGuard = 'EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)';
+  let crossSpacePolicy: CrossSpaceBlobPolicy =
+    input.crossSpacePolicy ?? { tag: 'unrestricted' };
 
   for (let attempt = 0; attempt < MAX_SWAP_CAS_ATTEMPTS; attempt += 1) {
     input.signal?.throwIfAborted();
 
     const readStatements: D1PreparedStatement[] = [
+      database.prepare('SELECT uri, deleted_at FROM space WHERE uri = ? LIMIT 1').bind(spaceUri),
+      database.prepare('SELECT rev FROM space_repo WHERE space = ? LIMIT 1').bind(spaceUri),
       database
-        .prepare('SELECT uri, deleted_at FROM space WHERE uri = ? LIMIT 1')
-        .bind(spaceUri),
+        .prepare(
+          `SELECT COUNT(*) AS count FROM space_import_staging
+           WHERE import_id = ? AND collection NOT IN (${publishedPlaceholders})`,
+        )
+        .bind(input.importId, ...PUBLISHED_COLLECTIONS),
       database
-        .prepare('SELECT rev FROM space_repo WHERE space = ? LIMIT 1')
-        .bind(spaceUri),
+        .prepare('SELECT COUNT(*) AS count FROM space_import_blob_staging WHERE import_id = ?')
+        .bind(input.importId),
     ];
     if (isAuthoritySpace) {
       readStatements.push(
+        database.prepare('SELECT policy_json FROM space_policy WHERE uri = ? LIMIT 1').bind(spaceUri),
         database
-          .prepare('SELECT policy_json FROM space_policy WHERE uri = ? LIMIT 1')
+          .prepare('SELECT did, read, write FROM memberspace_member WHERE space = ? ORDER BY did ASC')
           .bind(spaceUri),
       );
     }
@@ -250,16 +274,36 @@ export async function commitStagedImportSwap(
     const readResults = await database.batch(readStatements);
     const spaceRow = ((readResults[0]?.results ?? []) as readonly SpaceLookupRow[])[0] ?? null;
     const repoRow = ((readResults[1]?.results ?? []) as readonly SpaceRepoRevRow[])[0] ?? null;
+    const stagedUserCount = readCountFromBatchResult(readResults[2]);
+    const stagedBlobCount = readCountFromBatchResult(readResults[3]);
     const policyRow = isAuthoritySpace
-      ? ((readResults[2]?.results ?? []) as readonly SpacePolicyJsonRow[])[0] ?? null
+      ? ((readResults[4]?.results ?? []) as readonly SpacePolicyJsonRow[])[0] ?? null
       : null;
+    const memberRows = isAuthoritySpace
+      ? ((readResults[5]?.results ?? []) as readonly SnapshotMemberRow[])
+      : [];
 
     if (isAuthoritySpace && (!spaceRow || spaceRow.deleted_at !== null || !policyRow)) {
       throw new SpaceNotFound('Space not found');
     }
+    if (
+      stagedUserCount !== input.expectedRecordStagingCount ||
+      stagedBlobCount !== input.expectedBlobStagingCount
+    ) {
+      throw new SpaceConflictError('Space repo import staging expired before commit');
+    }
 
     const finalCommit = RepoCommit.fromState(input.baseSetHash);
-    if (isAuthoritySpace && input.prepareAuthorityPublishedRecords) {
+    let publishedRecordCount = 0;
+    let guardMemberSnapshot = false;
+    let memberSnapshotDigest = '';
+
+    if (isAuthoritySpace && policyRow !== null) {
+      const parsedPolicy = normalizeSpacePolicy(JSON.parse(policyRow.policy_json));
+      guardMemberSnapshot = areMembersPublished(parsedPolicy);
+      memberSnapshotDigest = guardMemberSnapshot
+        ? serializeMemberSnapshotDigest(memberRows)
+        : '';
       if (attempt > 0) {
         await database
           .prepare(
@@ -269,23 +313,37 @@ export async function commitStagedImportSwap(
           .bind(input.importId, ...PUBLISHED_COLLECTIONS)
           .run();
       }
-      const publishedRecords = await input.prepareAuthorityPublishedRecords();
+      const publishedWrites = (
+        await preparePolicyUpdateWritesFromSnapshot(input.spaceReference, {
+          nextPolicy: parsedPolicy,
+          discardMembers: false,
+          memberPublishChanged: true,
+          memberRows,
+          existingRecords: [],
+        })
+      ).filter(
+        (write): write is Exclude<PreparedSpaceWrite, { readonly action: 'delete' }> =>
+          write.action !== 'delete',
+      );
       input.signal?.throwIfAborted();
-      if (publishedRecords.length > 0) {
+      publishedRecordCount = publishedWrites.length;
+      if (publishedWrites.length > 0) {
         input.onStagedRows?.();
         await flushRecordStagingChunk(
           environment,
           input.importId,
-          publishedRecords.map((item) => item.row),
+          publishedWrites.map(toStagedRecordRow),
           input.createdAtMs,
           input.signal,
         );
-        for (const item of publishedRecords) {
-          finalCommit.add(item.row.collection, item.row.rkey, item.cid);
+        for (const write of publishedWrites) {
+          finalCommit.add(write.collection, write.rkey, write.cid);
         }
       }
     }
 
+    const totalExpectedRecordStagingCount =
+      input.expectedRecordStagingCount + publishedRecordCount;
     const setHashBase64 = toBase64(finalCommit.setHash.state());
     const expectedPrevRev = repoRow?.rev ?? null;
     const nextRev = nextTidAfter(expectedPrevRev);
@@ -293,147 +351,135 @@ export async function commitStagedImportSwap(
     const nowIso = new Date(nowMs).toISOString();
     const emptiedAt = finalCommit.setHash.isEmpty() ? nowMs : null;
 
+    const stagingAndBlobConditions: string[] = [
+      '(SELECT COUNT(*) FROM space_import_staging WHERE import_id = ?) = ?',
+      '(SELECT COUNT(*) FROM space_import_blob_staging WHERE import_id = ?) = ?',
+    ];
+    const stagingAndBlobParameters: unknown[] = [
+      input.importId,
+      totalExpectedRecordStagingCount,
+      input.importId,
+      input.expectedBlobStagingCount,
+    ];
+    if (crossSpacePolicy.tag === 'bounded' && input.expectedBlobStagingCount > 0) {
+      const crossSpaceGuard = buildCrossSpaceBlobSqlGuard({
+        did: input.did,
+        allowedSourceSpaces: crossSpacePolicy.allowedSourceSpaces,
+        blobCidSource: { tag: 'importStaging', importId: input.importId },
+      });
+      stagingAndBlobConditions.push(crossSpaceGuard.clause);
+      stagingAndBlobParameters.push(...crossSpaceGuard.parameters);
+    }
+    const stagingAndBlobClause = stagingAndBlobConditions.join(' AND ');
+
     const statements: D1PreparedStatement[] = [];
     if (repoRow === null) {
-      if (isAuthoritySpace) {
-        statements.push(
-          database
-            .prepare(
-              `INSERT OR IGNORE INTO space_repo (space, set_hash, rev, emptied_at)
-               SELECT ?, NULL, NULL, NULL
-               WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)`,
-            )
-            .bind(spaceUri, spaceUri),
-        );
-      } else {
+      if (!isAuthoritySpace) {
         statements.push(
           database
             .prepare(
               `INSERT OR IGNORE INTO space (uri, type, space_rev, created_at, deleted_at)
-               VALUES (?, ?, NULL, ?, NULL)`,
+               SELECT ?, ?, NULL, ?, NULL WHERE ${stagingAndBlobClause}`,
             )
-            .bind(spaceUri, input.spaceReference.spaceType, nowIso),
-          database
-            .prepare(
-              `INSERT OR IGNORE INTO space_repo (space, set_hash, rev, emptied_at)
-               VALUES (?, NULL, NULL, NULL)`,
-            )
-            .bind(spaceUri),
+            .bind(spaceUri, input.spaceReference.spaceType, nowIso, ...stagingAndBlobParameters),
         );
       }
+      statements.push(
+        database
+          .prepare(
+            `INSERT OR IGNORE INTO space_repo (space, set_hash, rev, emptied_at)
+             SELECT ?, NULL, NULL, NULL
+             WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
+               AND ${stagingAndBlobClause}`,
+          )
+          .bind(spaceUri, spaceUri, ...stagingAndBlobParameters),
+      );
     }
 
     const casStatementIndex = statements.length;
-    statements.push(
-      isAuthoritySpace && policyRow
-        ? database
-            .prepare(
-              `UPDATE space_repo
-               SET set_hash = ?, rev = ?, emptied_at = ?
-               WHERE space = ?
-                 AND rev IS ?
-                 AND EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
-                 AND EXISTS (SELECT 1 FROM space_policy WHERE uri = ? AND policy_json = ?)`,
-            )
-            .bind(
-              setHashBase64,
-              nextRev,
-              emptiedAt,
-              spaceUri,
-              expectedPrevRev,
-              spaceUri,
-              spaceUri,
-              policyRow.policy_json,
-            )
-        : database
-            .prepare(
-              `UPDATE space_repo
-               SET set_hash = ?, rev = ?, emptied_at = ?
-               WHERE space = ?
-                 AND rev IS ?`,
-            )
-            .bind(setHashBase64, nextRev, emptiedAt, spaceUri, expectedPrevRev),
-    );
+    const casConditions: string[] = ['space = ?', 'rev IS ?'];
+    const casParameters: unknown[] = [setHashBase64, nextRev, emptiedAt, spaceUri, expectedPrevRev];
+    if (isAuthoritySpace && policyRow !== null) {
+      casConditions.push(
+        'EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)',
+        'EXISTS (SELECT 1 FROM space_policy WHERE uri = ? AND policy_json = ?)',
+      );
+      casParameters.push(spaceUri, spaceUri, policyRow.policy_json);
+      if (guardMemberSnapshot) {
+        const memberGuard = buildMemberSnapshotGuard(spaceUri, memberSnapshotDigest);
+        casConditions.push(memberGuard.clause);
+        casParameters.push(...memberGuard.parameters);
+      }
+    }
+    casConditions.push(...stagingAndBlobConditions);
+    casParameters.push(...stagingAndBlobParameters);
 
     statements.push(
       database
-        .prepare(
-          `DELETE FROM space_record_blob
-           WHERE did = ?
-             AND space = ?
-             AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)`,
-        )
-        .bind(input.did, spaceUri, spaceUri, nextRev),
+        .prepare(`UPDATE space_repo SET set_hash = ?, rev = ?, emptied_at = ? WHERE ${casConditions.join(' AND ')}`)
+        .bind(...casParameters),
+      database.prepare(`DELETE FROM space_record_blob WHERE did = ? AND space = ? AND ${revGuard}`).bind(input.did, spaceUri, spaceUri, nextRev),
+      database.prepare(`DELETE FROM space_record WHERE space = ? AND ${revGuard}`).bind(spaceUri, spaceUri, nextRev),
       database
         .prepare(
-          `DELETE FROM space_record
-           WHERE space = ?
-             AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)`,
-        )
-        .bind(spaceUri, spaceUri, nextRev),
-      database
-        .prepare(
-          `INSERT INTO space_record (
-             uri, space, collection, rkey, cid, value, repo_rev, indexed_at
-           )
+          `INSERT INTO space_record (uri, space, collection, rkey, cid, value, repo_rev, indexed_at)
            SELECT uri, space, collection, rkey, cid, value, ?, ?
-           FROM space_import_staging
-           WHERE import_id = ?
-             AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)`,
+           FROM space_import_staging WHERE import_id = ? AND ${revGuard}`,
         )
         .bind(nextRev, nowIso, input.importId, spaceUri, nextRev),
       database
         .prepare(
-          `INSERT OR IGNORE INTO space_record_blob (
-             did, blob_cid, record_uri, blob_key, space
-           )
+          `INSERT OR IGNORE INTO space_record_blob (did, blob_cid, record_uri, blob_key, space)
            SELECT did, blob_cid, record_uri, blob_key, space
-           FROM space_import_blob_staging
-           WHERE import_id = ?
-             AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)`,
+           FROM space_import_blob_staging WHERE import_id = ? AND ${revGuard}`,
         )
         .bind(input.importId, spaceUri, nextRev),
       database
         .prepare(
-          `UPDATE blob
-           SET public_eligible = 0
-           WHERE did = ?
-             AND public_eligible = 1
-             AND cid IN (
-               SELECT DISTINCT blob_cid FROM space_import_blob_staging WHERE import_id = ?
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM blob_usage WHERE did = blob.did AND cid = blob.cid
-             )
-             AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)`,
+          `UPDATE blob SET public_eligible = 0
+           WHERE did = ? AND public_eligible = 1
+             AND cid IN (SELECT DISTINCT blob_cid FROM space_import_blob_staging WHERE import_id = ?)
+             AND NOT EXISTS (SELECT 1 FROM blob_usage WHERE did = blob.did AND cid = blob.cid)
+             AND ${revGuard}`,
         )
         .bind(input.did, input.importId, spaceUri, nextRev),
-      database
-        .prepare(
-          `DELETE FROM space_record_oplog
-           WHERE space = ?
-             AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)`,
-        )
-        .bind(spaceUri, spaceUri, nextRev),
-      database
-        .prepare(
-          `DELETE FROM space_import_blob_staging
-           WHERE import_id = ?
-             AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)`,
-        )
-        .bind(input.importId, spaceUri, nextRev),
-      database
-        .prepare(
-          `DELETE FROM space_import_staging
-           WHERE import_id = ?
-             AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)`,
-        )
-        .bind(input.importId, spaceUri, nextRev),
+      database.prepare(`DELETE FROM space_record_oplog WHERE space = ? AND ${revGuard}`).bind(spaceUri, spaceUri, nextRev),
+      database.prepare(`DELETE FROM space_import_blob_staging WHERE import_id = ? AND ${revGuard}`).bind(input.importId, spaceUri, nextRev),
+      database.prepare(`DELETE FROM space_import_staging WHERE import_id = ? AND ${revGuard}`).bind(input.importId, spaceUri, nextRev),
     );
 
     const results = await database.batch(statements);
     if (extractChangedRows(results[casStatementIndex]) === 1) {
       return nextRev;
+    }
+
+    const postMissChecks = await database.batch([
+      database.prepare('SELECT COUNT(*) AS count FROM space_import_staging WHERE import_id = ?').bind(input.importId),
+      database.prepare('SELECT COUNT(*) AS count FROM space_import_blob_staging WHERE import_id = ?').bind(input.importId),
+    ]);
+    if (
+      readCountFromBatchResult(postMissChecks[0]) !== totalExpectedRecordStagingCount ||
+      readCountFromBatchResult(postMissChecks[1]) !== input.expectedBlobStagingCount
+    ) {
+      throw new SpaceConflictError('Space repo import staging expired before commit');
+    }
+
+    if (crossSpacePolicy.tag === 'bounded' && input.expectedBlobStagingCount > 0) {
+      const stagedCidsResult = await database
+        .prepare('SELECT DISTINCT blob_cid FROM space_import_blob_staging WHERE import_id = ?')
+        .bind(input.importId)
+        .all<{ readonly blob_cid: string }>();
+      const stagedCids = (
+        (stagedCidsResult.results ?? []) as ReadonlyArray<{ readonly blob_cid: string }>
+      ).map((row) => row.blob_cid);
+      crossSpacePolicy = await assertCrossSpaceBlobLinksAllowed(environment, {
+        did: input.did,
+        targetSpace: spaceUri,
+        blobCids: stagedCids,
+        access: crossSpacePolicy.access,
+        onDenied: 'forbidden',
+        signal: input.signal,
+      });
     }
 
     if (attempt < MAX_SWAP_CAS_ATTEMPTS - 1) {

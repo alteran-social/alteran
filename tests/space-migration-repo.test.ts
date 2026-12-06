@@ -26,11 +26,9 @@ import {
   transitionStagedImport,
 } from '../src/services/space/migration/import-fsm';
 import { verifyAndStageImportBlobs } from '../src/services/space/migration/repo-import-stage';
+import { runPeriodicSpaceMaintenance } from '../src/services/space/notifications/maintenance';
 import { lexValueToDagJson } from '../src/services/space/records/dag-json';
-import {
-  getSpaceRepoState,
-  listSpaceRecords,
-} from '../src/services/space/records/read';
+import { getSpaceRepoState, listSpaceRecords } from '../src/services/space/records/read';
 import {
   SPACE_TEST_BASE_URL,
   SPACE_TEST_REMOTE_DID,
@@ -46,17 +44,68 @@ import {
 } from './helpers/space-test';
 
 const MEMBER_DID = 'did:plc:memberdid234567234567234' as DidString;
+const SECOND_MEMBER_DID = 'did:plc:secondmember234567234567' as DidString;
 const SPACE_TYPE = 'com.example.migration';
 const AUTH_SPACE = `at:space/${SPACE_TEST_USER_DID}/${SPACE_TYPE}/migrated` as SpaceRefString;
 const SECRET_SPACE = `at:space/${SPACE_TEST_USER_DID}/${SPACE_TYPE}/secret` as SpaceRefString;
 const REMOTE_SPACE = `at:space/${SPACE_TEST_REMOTE_DID}/${SPACE_TYPE}/remote` as SpaceRefString;
 
-function importRequest(bytes: Uint8Array, headers: Record<string, string>): Request {
-  return new Request(`${SPACE_TEST_BASE_URL}/xrpc/com.atproto.space.importRepo`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/vnd.dasl.star', ...headers },
-    body: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
-  });
+type UploadedBlobJson = {
+  readonly $type: 'blob';
+  readonly ref: { readonly $link: string };
+  readonly mimeType: string;
+  readonly size: number;
+};
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+function postImport(environment: Env, bytes: Uint8Array, headers: Record<string, string>): Promise<Response> {
+  return ImportRepo.POST({
+    locals: { env: environment },
+    request: new Request(`${SPACE_TEST_BASE_URL}/xrpc/com.atproto.space.importRepo`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/vnd.dasl.star', ...headers },
+      body: toArrayBuffer(bytes),
+    }),
+  } as unknown as APIContext);
+}
+
+async function uploadBytes(
+  environment: Env,
+  bytes: Uint8Array,
+  headers: Record<string, string>,
+): Promise<UploadedBlobJson> {
+  const response = await UploadBlob.POST({
+    locals: { env: environment },
+    request: new Request(`${SPACE_TEST_BASE_URL}/xrpc/com.atproto.repo.uploadBlob`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', ...headers },
+      body: toArrayBuffer(bytes),
+    }),
+  } as unknown as APIContext);
+  expect(response.status).toBe(200);
+  return ((await response.json()) as { readonly blob: UploadedBlobJson }).blob;
+}
+
+function interceptFirstSwapBatch(
+  environment: Env,
+  beforeSwap: () => Promise<void>,
+): Env {
+  let triggered = false;
+  const interceptedDatabase = {
+    ...environment.ALTERAN_DB,
+    prepare: (query: string) => environment.ALTERAN_DB.prepare(query),
+    batch: async (statements: Parameters<typeof environment.ALTERAN_DB.batch>[0]) => {
+      if (!triggered && statements.length >= 9) {
+        triggered = true;
+        await beforeSwap();
+      }
+      return environment.ALTERAN_DB.batch(statements);
+    },
+  };
+  return { ...environment, ALTERAN_DB: interceptedDatabase } as Env;
 }
 
 describe('staged importRepo FSM, atomic swap, authority republish, and cross-space blob theft defense', () => {
@@ -91,23 +140,12 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
     const auth = await bearerHeaders(env);
 
     const authStar = await buildTestRepoStar(AUTH_SPACE, SPACE_TEST_USER_DID, '3kbcq3p7ad42b', [
-      {
-        collection: 'com.atproto.space.policy',
-        rkey: 'self',
-        record: { policy: { $type: 'com.atproto.personalspace.policy' } },
-      },
-      {
-        collection: 'com.example.item',
-        rkey: '3kbcq3p7ad42b',
-        record: { title: 'imported item' },
-      },
+      { collection: 'com.atproto.space.policy', rkey: 'self', record: { policy: { $type: 'com.atproto.personalspace.policy' } } },
+      { collection: 'com.example.item', rkey: '3kbcq3p7ad42b', record: { title: 'imported item' } },
     ]);
-    const missingAuthSpace = await ImportRepo.POST({
-      locals: { env },
-      request: importRequest(authStar, auth),
-    } as any);
+    const missingAuthSpace = await postImport(env, authStar, auth);
     expect(missingAuthSpace.status).toBe(400);
-    expect((await missingAuthSpace.json()).error).toBe('SpaceNotFound');
+    expect(((await missingAuthSpace.json()) as { readonly error: string }).error).toBe('SpaceNotFound');
 
     await seedHostedSpace(env, AUTH_SPACE, {
       $type: 'com.atproto.memberspace.policy',
@@ -116,112 +154,60 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
     });
     await env.ALTERAN_DB.prepare(
       'INSERT INTO memberspace_member (space, did, read, write) VALUES (?, ?, 1, 1)',
-    )
-      .bind(AUTH_SPACE, MEMBER_DID)
-      .run();
+    ).bind(AUTH_SPACE, MEMBER_DID).run();
 
-    const importedAuth = await ImportRepo.POST({
-      locals: { env },
-      request: importRequest(authStar, auth),
-    } as any);
-    expect(importedAuth.status).toBe(200);
-
+    expect((await postImport(env, authStar, auth)).status).toBe(200);
     const listedAuth = await listSpaceRecords(env, SPACE_TEST_USER_DID, AUTH_SPACE, { limit: 50 });
     expect(listedAuth.records.map((entry) => entry.collection).sort()).toEqual([
       'com.atproto.memberspace.member',
       'com.atproto.space.policy',
       'com.example.item',
     ]);
-    const publishedPolicy = listedAuth.records.find(
-      (entry) => entry.collection === 'com.atproto.space.policy',
+    const publishedPolicy = listedAuth.records.find((entry) => entry.collection === 'com.atproto.space.policy');
+    expect((publishedPolicy?.value as { readonly policy?: { readonly $type?: string } })?.policy?.$type).toBe(
+      'com.atproto.memberspace.policy',
     );
-    expect((publishedPolicy?.value as any)?.policy?.$type).toBe('com.atproto.memberspace.policy');
 
     const migrationBlobBytes = new TextEncoder().encode('migrated-blob-uploaded-later');
-    const migrationUpload = await UploadBlob.POST({
-      locals: { env },
-      request: new Request(`${SPACE_TEST_BASE_URL}/xrpc/com.atproto.repo.uploadBlob`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/octet-stream', ...auth },
-        body: migrationBlobBytes.buffer.slice(
-          migrationBlobBytes.byteOffset,
-          migrationBlobBytes.byteOffset + migrationBlobBytes.byteLength,
-        ) as ArrayBuffer,
-      }),
-    } as any);
-    const uploadedMeta = (await migrationUpload.json()).blob;
+    const uploadedMeta = await uploadBytes(env, migrationBlobBytes, auth);
     await env.ALTERAN_DB.prepare('DELETE FROM blob WHERE did = ? AND cid = ?')
-      .bind(SPACE_TEST_USER_DID, uploadedMeta.ref.$link)
-      .run();
+      .bind(SPACE_TEST_USER_DID, uploadedMeta.ref.$link).run();
 
+    const remoteBlobRef = {
+      $type: 'blob',
+      ref: parseCid(uploadedMeta.ref.$link),
+      mimeType: uploadedMeta.mimeType,
+      size: uploadedMeta.size,
+    };
+    // Repeat the same blob CID twice inside one record to verify PK dedupe on staged blob count.
     const remoteStar = await buildTestRepoStar(REMOTE_SPACE, SPACE_TEST_USER_DID, '3kbcq3p7ad42c', [
-      {
-        collection: 'com.atproto.space.policy',
-        rkey: 'self',
-        record: { policy: { $type: 'com.atproto.personalspace.policy' } },
-      },
-      {
-        collection: 'com.example.file',
-        rkey: '3kbcq3p7ad42c',
-        record: {
-          blob: {
-            $type: 'blob',
-            ref: parseCid(uploadedMeta.ref.$link),
-            mimeType: uploadedMeta.mimeType,
-            size: uploadedMeta.size,
-          },
-        },
-      },
+      { collection: 'com.atproto.space.policy', rkey: 'self', record: { policy: { $type: 'com.atproto.personalspace.policy' } } },
+      { collection: 'com.example.file', rkey: '3kbcq3p7ad42c', record: { primary: remoteBlobRef, thumbnail: remoteBlobRef } },
     ]);
 
-    const importedRemote = await ImportRepo.POST({
-      locals: { env },
-      request: importRequest(remoteStar, auth),
-    } as any);
-    expect(importedRemote.status).toBe(200);
-
+    expect((await postImport(env, remoteStar, auth)).status).toBe(200);
     const listedRemote = await listSpaceRecords(env, SPACE_TEST_USER_DID, REMOTE_SPACE, { limit: 50 });
     expect(listedRemote.records.map((entry) => entry.collection)).toEqual(['com.example.file']);
     expect((await getSpaceRepoState(env, REMOTE_SPACE))?.emptiedAt).toBeNull();
+    expect(
+      (await env.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM space_notification_retry').first<{ readonly count: number }>())?.count,
+    ).toBe(0);
+    expect(
+      (await env.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM space_import_staging').first<{ readonly count: number }>())?.count,
+    ).toBe(0);
+    expect(
+      (await env.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM space_import_blob_staging').first<{ readonly count: number }>())?.count,
+    ).toBe(0);
 
-    const outboxCount = await env.ALTERAN_DB.prepare(
-      'SELECT COUNT(*) AS count FROM space_notification_retry',
-    ).first<{ count: number }>();
-    expect(outboxCount?.count).toBe(0);
-
-    const stagingCount = await env.ALTERAN_DB.prepare(
-      'SELECT COUNT(*) AS count FROM space_import_staging',
-    ).first<{ count: number }>();
-    const blobStagingCount = await env.ALTERAN_DB.prepare(
-      'SELECT COUNT(*) AS count FROM space_import_blob_staging',
-    ).first<{ count: number }>();
-    expect(stagingCount?.count).toBe(0);
-    expect(blobStagingCount?.count).toBe(0);
-
-    // Subsequent uploadBlob makes space.getBlob succeed for the migrated blob.
-    const reupload = await UploadBlob.POST({
-      locals: { env },
-      request: new Request(`${SPACE_TEST_BASE_URL}/xrpc/com.atproto.repo.uploadBlob`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/octet-stream', ...auth },
-        body: migrationBlobBytes.buffer.slice(
-          migrationBlobBytes.byteOffset,
-          migrationBlobBytes.byteOffset + migrationBlobBytes.byteLength,
-        ) as ArrayBuffer,
-      }),
-    } as any);
-    expect(reupload.status).toBe(200);
-
+    await uploadBytes(env, migrationBlobBytes, auth);
     const blobUrl = `${SPACE_TEST_BASE_URL}/xrpc/com.atproto.space.getBlob?space=${encodeURIComponent(REMOTE_SPACE)}&repo=${SPACE_TEST_USER_DID}&cid=${uploadedMeta.ref.$link}`;
     const fetchedBlob = await GetSpaceBlob.GET({
       locals: { env },
       request: new Request(blobUrl, { headers: auth }),
       url: new URL(blobUrl),
-    } as any);
+    } as unknown as APIContext);
     expect(fetchedBlob.status).toBe(200);
-    expect(new TextDecoder().decode(await fetchedBlob.arrayBuffer())).toBe(
-      'migrated-blob-uploaded-later',
-    );
+    expect(new TextDecoder().decode(await fetchedBlob.arrayBuffer())).toBe('migrated-blob-uploaded-later');
   });
 
   it('rejects Content-Encoding, size limit, CBOR depth > 64, RepoMismatch, and blocks cross-space blob theft', async () => {
@@ -229,20 +215,7 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
     const auth = await bearerHeaders(env);
     await seedHostedSpace(env, SECRET_SPACE);
 
-    const secretBytes = new TextEncoder().encode('confidential-vault-secret');
-    const uploadSecret = await UploadBlob.POST({
-      locals: { env },
-      request: new Request(`${SPACE_TEST_BASE_URL}/xrpc/com.atproto.repo.uploadBlob`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/octet-stream', ...auth },
-        body: secretBytes.buffer.slice(
-          secretBytes.byteOffset,
-          secretBytes.byteOffset + secretBytes.byteLength,
-        ) as ArrayBuffer,
-      }),
-    } as any);
-    const secretBlob = (await uploadSecret.json()).blob;
-
+    const secretBlob = await uploadBytes(env, new TextEncoder().encode('confidential-vault-secret'), auth);
     expect(
       (
         await CreateRecord.POST(
@@ -277,30 +250,21 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
       },
     ]);
 
-    const encodedResp = await ImportRepo.POST({
-      locals: { env },
-      request: importRequest(theftStar, { ...auth, 'content-encoding': 'gzip' }),
-    } as any);
+    const encodedResp = await postImport(env, theftStar, { ...auth, 'content-encoding': 'gzip' });
     expect(encodedResp.status).toBe(400);
-    expect((await encodedResp.json()).error).toBe('InvalidRequest');
+    expect(((await encodedResp.json()) as { readonly error: string }).error).toBe('InvalidRequest');
 
     const tightLimitEnv = { ...env, PDS_MAX_SPACE_IMPORT_BYTES: '64' } as Env;
-    const tooLargeResp = await ImportRepo.POST({
-      locals: { env: tightLimitEnv },
-      request: importRequest(theftStar, auth),
-    } as any);
+    const tooLargeResp = await postImport(tightLimitEnv, theftStar, auth);
     expect(tooLargeResp.status).toBe(413);
-    expect((await tooLargeResp.json()).error).toBe('PayloadTooLarge');
+    expect(((await tooLargeResp.json()) as { readonly error: string }).error).toBe('PayloadTooLarge');
 
     const wrongRepoStar = await buildTestRepoStar(REMOTE_SPACE, SPACE_TEST_REMOTE_DID, '3kbcq3p7ad42f', [
       { collection: 'com.example.item', rkey: '3kbcq3p7ad42f', record: { text: 'wrong owner' } },
     ]);
-    const mismatchResp = await ImportRepo.POST({
-      locals: { env },
-      request: importRequest(wrongRepoStar, auth),
-    } as any);
+    const mismatchResp = await postImport(env, wrongRepoStar, auth);
     expect(mismatchResp.status).toBe(400);
-    expect((await mismatchResp.json()).error).toBe('RepoMismatch');
+    expect(((await mismatchResp.json()) as { readonly error: string }).error).toBe('RepoMismatch');
 
     let deepObject: Record<string, unknown> = { leaf: true };
     for (let depth = 0; depth < 68; depth += 1) {
@@ -309,44 +273,35 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
     const deepStar = await buildTestRepoStar(REMOTE_SPACE, SPACE_TEST_USER_DID, '3kbcq3p7ad42g', [
       { collection: 'com.example.deep', rkey: '3kbcq3p7ad42g', record: deepObject },
     ]);
-    const deepResp = await ImportRepo.POST({
-      locals: { env },
-      request: importRequest(deepStar, auth),
-    } as any);
+    const deepResp = await postImport(env, deepStar, auth);
     expect(deepResp.status).toBe(400);
-    expect((await deepResp.json()).error).toBe('InvalidRepoFile');
+    expect(((await deepResp.json()) as { readonly error: string }).error).toBe('InvalidRepoFile');
 
     const importUrl = `${SPACE_TEST_BASE_URL}/xrpc/com.atproto.space.importRepo`;
     const remoteOnlyScope = `atproto space:${SPACE_TYPE}?authority=${SPACE_TEST_REMOTE_DID}&collection=*`;
-    const blockedTheft = await ImportRepo.POST({
-      locals: { env },
-      request: importRequest(
-        theftStar,
-        await oauthSpaceHeaders(env, remoteOnlyScope, 'POST', importUrl),
-      ),
-    } as any);
+    const blockedTheft = await postImport(
+      env,
+      theftStar,
+      await oauthSpaceHeaders(env, remoteOnlyScope, 'POST', importUrl),
+    );
     expect(blockedTheft.status).toBe(403);
-    expect((await blockedTheft.json()).error).toBe('Forbidden');
+    expect(((await blockedTheft.json()) as { readonly error: string }).error).toBe('Forbidden');
     expect(await getSpaceRepoState(env, REMOTE_SPACE)).toBeNull();
-
-    const stagingAfterAbort = await env.ALTERAN_DB.prepare(
-      'SELECT COUNT(*) AS count FROM space_import_staging',
-    ).first<{ count: number }>();
-    expect(stagingAfterAbort?.count).toBe(0);
+    expect(
+      (await env.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM space_import_staging').first<{ readonly count: number }>())?.count,
+    ).toBe(0);
 
     const dualScope = `${remoteOnlyScope} space:${SPACE_TYPE}?authority=${SPACE_TEST_USER_DID}&skey=secret&action=read_self`;
-    const allowedTheftCheck = await ImportRepo.POST({
-      locals: { env },
-      request: importRequest(
-        theftStar,
-        await oauthSpaceHeaders(env, dualScope, 'POST', importUrl),
-      ),
-    } as any);
+    const allowedTheftCheck = await postImport(
+      env,
+      theftStar,
+      await oauthSpaceHeaders(env, dualScope, 'POST', importUrl),
+    );
     expect(allowedTheftCheck.status).toBe(200);
     expect((await listSpaceRecords(env, SPACE_TEST_USER_DID, REMOTE_SPACE, { limit: 10 })).records).toHaveLength(1);
   });
 
-  it('commits authority importRepo and published policy/member records in one atomic D1 swap batch with valid LtHash', async () => {
+  it('commits authority importRepo atomically, retries on concurrent member changes (Bug 9), aborts cleanly if staging is pruned (Bug 8), and blocks TOCTOU cross-space blob links (Bug 10)', async () => {
     const { env: environment, kemPublicDidKey } = await makeSpaceTestEnv();
     const auth = await bearerHeaders(environment);
     await seedHostedSpace(environment, AUTH_SPACE, {
@@ -354,6 +309,7 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
       publishPolicy: true,
       publishMembers: true,
     });
+    await seedHostedSpace(environment, SECRET_SPACE);
     await environment.ALTERAN_DB.prepare(
       'INSERT INTO memberspace_member (space, did, read, write) VALUES (?, ?, 1, 1)',
     ).bind(AUTH_SPACE, MEMBER_DID).run();
@@ -362,31 +318,18 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
       { collection: 'com.example.item', rkey: '3kbcq3p7ada2a', record: { title: 'atomic-swap' } },
     ]);
 
-    let swapWriteBatches = 0;
-    const instrumentedDatabase = {
-      ...environment.ALTERAN_DB,
-      prepare: (query: string) => environment.ALTERAN_DB.prepare(query),
-      batch: async (statements: Parameters<typeof environment.ALTERAN_DB.batch>[0]) => {
-        if (statements.length >= 9) {
-          swapWriteBatches += 1;
-        }
-        return environment.ALTERAN_DB.batch(statements);
-      },
-    };
-    const response = await ImportRepo.POST({
-      locals: { env: { ...environment, ALTERAN_DB: instrumentedDatabase } as Env },
-      request: importRequest(archiveBytes, auth),
-    } as unknown as APIContext);
-    expect(response.status).toBe(200);
-    expect(swapWriteBatches).toBe(1);
+    // Bug 9: Concurrent memberspace_member change under identical policy_json & space_repo.rev
+    // must trigger memberSnapshotClause CAS conflict, retry, and publish BOTH members + valid LtHash.
+    const racingMemberEnv = interceptFirstSwapBatch(environment, async () => {
+      await environment.ALTERAN_DB.prepare(
+        'INSERT INTO memberspace_member (space, did, read, write) VALUES (?, ?, 1, 0)',
+      ).bind(AUTH_SPACE, SECOND_MEMBER_DID).run();
+    });
+    expect((await postImport(racingMemberEnv, archiveBytes, auth)).status).toBe(200);
+    expect(
+      (await environment.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM space_record_oplog WHERE space = ?').bind(AUTH_SPACE).first<{ readonly count: number }>())?.count,
+    ).toBe(0);
 
-    // No second applySpaceWrites batch occurred, so space_record_oplog stays empty.
-    const oplogCount = await environment.ALTERAN_DB.prepare(
-      'SELECT COUNT(*) AS count FROM space_record_oplog WHERE space = ?',
-    ).bind(AUTH_SPACE).first<{ readonly count: number }>();
-    expect(oplogCount?.count).toBe(0);
-
-    // Exported STAR verifies that space_repo.set_hash includes imported + published records.
     const starEncap = await encapsulate(kemPublicDidKey);
     const exportedResponse = await callSpaceGet(
       GetRepo,
@@ -399,37 +342,91 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
       [await collectStreamBytes(exportedResponse.body as ReadableStream<Uint8Array>)],
       { space: AUTH_SPACE, repo: SPACE_TEST_USER_DID, headers: exportedResponse.headers, ...starEncap },
     );
-    expect(verified.records.map((entry) => entry.collection).sort()).toEqual([
-      'com.atproto.memberspace.member',
-      'com.atproto.space.policy',
-      'com.example.item',
+    expect(verified.records.map((entry) => `${entry.collection}/${entry.rkey}`).sort()).toEqual([
+      `com.atproto.memberspace.member/${MEMBER_DID}`,
+      `com.atproto.memberspace.member/${SECOND_MEMBER_DID}`,
+      'com.atproto.space.policy/self',
+      'com.example.item/3kbcq3p7ada2a',
     ]);
 
-    // A CAS-exhausted import swap leaves existing published policy/member records intact.
-    const conflictingDatabase = {
-      ...environment.ALTERAN_DB,
-      prepare: (query: string) => environment.ALTERAN_DB.prepare(query),
-      batch: async (statements: Parameters<typeof environment.ALTERAN_DB.batch>[0]) => {
-        if (statements.length >= 9) {
-          return statements.map(() => ({ results: [], success: true, meta: { changes: 0, rows_written: 0 } }));
-        }
-        return environment.ALTERAN_DB.batch(statements);
-      },
-    };
-    const conflictResponse = await ImportRepo.POST({
-      locals: { env: { ...environment, ALTERAN_DB: conflictingDatabase } as Env },
-      request: importRequest(archiveBytes, auth),
-    } as unknown as APIContext);
-    expect(conflictResponse.status).toBe(503);
-    expect(((await conflictResponse.json()) as { readonly error: string }).error).toBe(
+    const repoBeforePruneRace = await getSpaceRepoState(environment, AUTH_SPACE);
+    // Bug 8: If maintenance prunes staging rows right before the swap batch executes,
+    // CAS must fail cleanly (503) without wiping existing space_record or mutating set_hash!
+    const nextArchiveBytes = await buildTestRepoStar(AUTH_SPACE, SPACE_TEST_USER_DID, '3kbcq3p7ada2b', [
+      { collection: 'com.example.item', rkey: '3kbcq3p7ada2b', record: { title: 'pruned-before-swap' } },
+    ]);
+    const prunedBeforeSwapEnv = interceptFirstSwapBatch(environment, async () => {
+      await runPeriodicSpaceMaintenance(environment, { nowMs: Date.now() + 2 * 60 * 60 * 1000 });
+    });
+    const prunedResponse = await postImport(prunedBeforeSwapEnv, nextArchiveBytes, auth);
+    expect(prunedResponse.status).toBe(503);
+    expect(((await prunedResponse.json()) as { readonly error: string }).error).toBe(
       new SpaceConflictError().code,
     );
-    const remaining = await listSpaceRecords(environment, SPACE_TEST_USER_DID, AUTH_SPACE, { limit: 50 });
-    expect(remaining.records.map((entry) => entry.collection).sort()).toEqual([
-      'com.atproto.memberspace.member',
-      'com.atproto.space.policy',
-      'com.example.item',
+    const repoAfterPruneRace = await getSpaceRepoState(environment, AUTH_SPACE);
+    expect(repoAfterPruneRace?.rev).toBe(repoBeforePruneRace?.rev);
+    expect(repoAfterPruneRace?.setHash).toEqual(repoBeforePruneRace?.setHash);
+    expect(
+      (await listSpaceRecords(environment, SPACE_TEST_USER_DID, AUTH_SPACE, { limit: 50 })).records
+        .map((entry) => `${entry.collection}/${entry.rkey}`)
+        .sort(),
+    ).toEqual([
+      `com.atproto.memberspace.member/${MEMBER_DID}`,
+      `com.atproto.memberspace.member/${SECOND_MEMBER_DID}`,
+      'com.atproto.space.policy/self',
+      'com.example.item/3kbcq3p7ada2a',
     ]);
+
+    // Bug 10: TOCTOU cross-space blob link during importRepo swap must fail with 403 Forbidden
+    // and leave REMOTE_SPACE untouched with zero staging rows.
+    const toctouBlob = await uploadBytes(environment, new TextEncoder().encode('toctou-import-secret'), auth);
+    const toctouStar = await buildTestRepoStar(REMOTE_SPACE, SPACE_TEST_USER_DID, '3kbcq3p7ada2c', [
+      {
+        collection: 'com.example.stolen',
+        rkey: '3kbcq3p7ada2c',
+        record: {
+          file: {
+            $type: 'blob',
+            ref: parseCid(toctouBlob.ref.$link),
+            mimeType: toctouBlob.mimeType,
+            size: toctouBlob.size,
+          },
+        },
+      },
+    ]);
+    const importUrl = `${SPACE_TEST_BASE_URL}/xrpc/com.atproto.space.importRepo`;
+    const remoteOnlyScope = `atproto space:${SPACE_TYPE}?authority=${SPACE_TEST_REMOTE_DID}&collection=*`;
+    const toctouEnv = interceptFirstSwapBatch(environment, async () => {
+      const attachResponse = await CreateRecord.POST(
+        makePostContext(
+          environment,
+          '/xrpc/com.atproto.space.createRecord',
+          {
+            space: SECRET_SPACE,
+            repo: SPACE_TEST_USER_DID,
+            collection: 'com.example.secret',
+            rkey: '3kbcq3p7ada2d',
+            record: { file: toctouBlob },
+          },
+          auth,
+        ),
+      );
+      expect(attachResponse.status).toBe(200);
+    });
+    const toctouResponse = await postImport(
+      toctouEnv,
+      toctouStar,
+      await oauthSpaceHeaders(environment, remoteOnlyScope, 'POST', importUrl),
+    );
+    expect(toctouResponse.status).toBe(403);
+    expect(((await toctouResponse.json()) as { readonly error: string }).error).toBe('Forbidden');
+    expect(await getSpaceRepoState(environment, REMOTE_SPACE)).toBeNull();
+    expect(
+      (await environment.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM space_import_staging').first<{ readonly count: number }>())?.count,
+    ).toBe(0);
+    expect(
+      (await environment.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM space_import_blob_staging').first<{ readonly count: number }>())?.count,
+    ).toBe(0);
   });
 
   it('chunks large import blob staging into bounded D1 batches and rejects CBOR __proto__ keys while keeping lexValueToDagJson prototype-safe', async () => {
@@ -452,7 +449,7 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
       defaultBlobKey: `blobs/by-cid/stage-${index}`,
       space: REMOTE_SPACE,
     }));
-    await verifyAndStageImportBlobs(
+    const stagedResult = await verifyAndStageImportBlobs(
       { ...environment, ALTERAN_DB: trackedDatabase } as Env,
       {
         importId: 'chunked-stage-test',
@@ -463,13 +460,13 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
         createdAtMs: Date.now(),
       },
     );
+    expect(stagedResult.stagedBlobCount).toBe(260);
     expect(Math.max(...maxBatchLengths)).toBeLessThanOrEqual(25);
     const stagedCount = await environment.ALTERAN_DB.prepare(
       'SELECT COUNT(*) AS count FROM space_import_blob_staging WHERE import_id = ?',
     ).bind('chunked-stage-test').first<{ readonly count: number }>();
     expect(stagedCount?.count).toBe(260);
 
-    // Build a valid DRISL CBOR record with own "__proto__" map key and verify importRepo rejects it.
     const protoRecord: Record<string, unknown> = { $type: 'com.example.proto', safe: 'ok' };
     Object.defineProperty(protoRecord, '__proto__', { value: { polluted: true }, enumerable: true, writable: true, configurable: true });
     const encodedProto = encode(protoRecord);
@@ -477,13 +474,12 @@ describe('staged importRepo FSM, atomic swap, authority republish, and cross-spa
     const protoCommit = RepoCommit.fromRecords([protoEntry]).toCommit({ space: REMOTE_SPACE, repo: SPACE_TEST_USER_DID, rev: '3kbcq3p7ada2b' });
     const starChunks: Uint8Array[] = [];
     for await (const chunk of writeRepoStar(protoCommit, [protoEntry])) starChunks.push(chunk);
-    const protoResponse = await ImportRepo.POST({ locals: { env: environment }, request: importRequest(ui8Concat(starChunks), auth) } as unknown as APIContext);
+    const protoResponse = await postImport(environment, ui8Concat(starChunks), auth);
     expect(protoResponse.status).toBe(400);
     const protoBody = (await protoResponse.json()) as { readonly error: string; readonly message: string };
     expect(protoBody.error).toBe('InvalidRepoFile');
     expect(protoBody.message).toMatch(/__proto__/);
 
-    // lexValueToDagJson defines own "__proto__" without mutating prototype or dropping key.
     const dagJson = lexValueToDagJson(protoRecord) as Record<string, unknown>;
     expect(Object.getPrototypeOf(dagJson)).toBe(Object.prototype);
     expect(Object.hasOwn(dagJson, '__proto__')).toBe(true);

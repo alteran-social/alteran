@@ -6,6 +6,7 @@ import {
   type SpaceRefString,
   isValidTid,
 } from '@atproto/syntax';
+import { setAccountState } from '../src/db/dal';
 import {
   SpaceAlreadyExists,
   SpaceNotFound,
@@ -456,5 +457,42 @@ describe('memberspace operations and writer-set synchronization', () => {
       'SELECT rkey FROM space_record WHERE space = ? AND collection = ?',
     ).bind(space, MEMBER_RECORD_COLLECTION).all();
     expect(remaining.results).toEqual([]);
+  });
+
+  it('rejects takendown and suspended accounts with AccountTakedown before param parsing on getSpace and listMembers while allowing deactivated', async () => {
+    const { env, token } = await setupSpaceTestEnv();
+    const createResponse = await createSpacePost(
+      postContext(env, 'com.atproto.space.createSpace', {
+        spaceType: SPACE_TYPE,
+        skey: 'takedown-inspect',
+        policy: { $type: MEMBER_SPACE_POLICY_TYPE },
+      }, { token }),
+    );
+    const { space } = (await createResponse.json()) as { space: SpaceRefString };
+
+    for (const status of ['takendown', 'suspended'] as const) {
+      await setAccountState(env, AUTHORITY_DID, { tag: status });
+      for (const spaceParameter of ['not-a-space-ref', space]) {
+        const getSpaceResponse = await getSpaceGet(
+          getContext(env, 'com.atproto.space.getSpace', { space: spaceParameter }, token),
+        );
+        expect(getSpaceResponse.status).toBe(401);
+        expect((await getSpaceResponse.json()).error).toBe('AccountTakedown');
+
+        const listMembersResponse = await listMembersGet(
+          getContext(env, 'com.atproto.memberspace.listMembers', { space: spaceParameter }, token),
+        );
+        expect(listMembersResponse.status).toBe(401);
+        expect((await listMembersResponse.json()).error).toBe('AccountTakedown');
+      }
+    }
+
+    await setAccountState(env, AUTHORITY_DID, { tag: 'deactivated' });
+    expect(
+      (await getSpaceGet(getContext(env, 'com.atproto.space.getSpace', { space }, token))).status,
+    ).toBe(200);
+    expect(
+      (await listMembersGet(getContext(env, 'com.atproto.memberspace.listMembers', { space }, token))).status,
+    ).toBe(200);
   });
 });

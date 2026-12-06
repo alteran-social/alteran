@@ -15,7 +15,6 @@ import {
   withPrivateNoStoreHeaders,
 } from '../../services/space/lifecycle/http-helpers';
 import { resolveConfiguredAuthorityDid } from '../../services/space/notifications/transport';
-import { getSpaceRepoState } from '../../services/space/records/read';
 
 export const prerender = false;
 
@@ -108,18 +107,24 @@ export async function POST({ locals, request }: APIContext): Promise<Response> {
       throw new Forbidden('Revocation audience does not match a repo hosted here');
     }
 
-    // Silent 200 OK without writing to D1 when this PDS holds no space_repo
-    // for the space, closing both the participation oracle and D1 bloat vector.
-    const repoState = await getSpaceRepoState(env, parsed.spaceReference);
-    if (repoState === null) {
+    const spaceUri = parsed.spaceReference.toString();
+    // Silent 200 OK without writing to D1 when this PDS holds neither a
+    // space_repo nor an active space row, closing both the participation
+    // oracle and D1 bloat vector while still persisting revocations for active
+    // authority spaces whose empty repo was pruned (they still serve listWriters).
+    const participationRow = await env.ALTERAN_DB.prepare(
+      `SELECT (
+         EXISTS (SELECT 1 FROM space_repo WHERE space = ?)
+         OR EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
+       ) AS shouldPersist`,
+    )
+      .bind(spaceUri, spaceUri)
+      .first<{ readonly shouldPersist: number }>();
+    if (participationRow?.shouldPersist !== 1) {
       return emptyOkResponse(requestId);
     }
 
-    await recordRevokedSpaceCredentials(
-      env,
-      parsed.spaceReference.toString(),
-      parsed.credentials,
-    );
+    await recordRevokedSpaceCredentials(env, spaceUri, parsed.credentials);
 
     return emptyOkResponse(requestId);
   } catch (error) {

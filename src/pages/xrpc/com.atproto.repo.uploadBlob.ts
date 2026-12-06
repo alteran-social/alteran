@@ -120,9 +120,10 @@ export async function POST({ locals, request }: APIContext) {
 
     // Only promote public_eligible (and reconcile MIME on 0 -> 1 or unreferenced
     // blobs) once the R2 object is durably confirmed present. Keep freshly
-    // uploaded migrated space-only blobs private (public_eligible = 0).
+    // uploaded and deactivated-account migration-retry space-only blobs private.
     await markBlobPublicEligible(env, did, identity.cid, contentType, {
-      preserveSpaceOnlyPrivate: registration.tag === 'registered',
+      preserveSpaceOnlyPrivate:
+        registration.tag === 'registered' || accountState?.tag === 'deactivated',
     });
 
     // Mirror upstream shape exactly; return the current upload's computed MIME

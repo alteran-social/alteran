@@ -265,15 +265,24 @@ export async function processDueSyncerRetry(
   const notice = parseSyncerNotice(retry.noticeJson);
   const spaceReference = tryParseSpaceRef(retry.space);
 
+  const clearMatch = {
+    retryAtMs: retry.retryAt,
+    noticeJson: retry.noticeJson,
+    attempts: retry.attempts,
+  } as const;
+  const rescheduleGuard = {
+    expectedRetryAtMs: retry.retryAt,
+    expectedNoticeJson: retry.noticeJson,
+    expectedAttempts: retry.attempts,
+  } as const;
+
   if (
     notice === null ||
     spaceReference === null ||
     configuredDid === null ||
     spaceReference.spaceDid !== configuredDid
   ) {
-    await clearSyncerNoticeRetry(environment, recipient, {
-      retryAtMs: retry.retryAt,
-    });
+    await clearSyncerNoticeRetry(environment, recipient, clearMatch);
     return;
   }
 
@@ -282,9 +291,7 @@ export async function processDueSyncerRetry(
     spaceReference.spaceDid,
   );
   if (authorityState?.tag === 'deleted') {
-    await clearSyncerNoticeRetry(environment, recipient, {
-      retryAtMs: retry.retryAt,
-    });
+    await clearSyncerNoticeRetry(environment, recipient, clearMatch);
     return;
   }
 
@@ -296,13 +303,17 @@ export async function processDueSyncerRetry(
       nowMs,
     });
     if (deferred.tag === 'expired') {
-      await clearSyncerNoticeRetry(environment, recipient, {
-        retryAtMs: retry.retryAt,
-      });
-      await abandonExpiredSyncerNotice(environment, recipient, notice, nowIso);
+      const cleared = await clearSyncerNoticeRetry(
+        environment,
+        recipient,
+        clearMatch,
+      );
+      if (cleared) {
+        await abandonExpiredSyncerNotice(environment, recipient, notice, nowIso);
+      }
     } else if (deferred.tag === 'scheduledForRetry') {
       await rescheduleSyncerNoticeRetry(environment, recipient, {
-        expectedRetryAtMs: retry.retryAt,
+        ...rescheduleGuard,
         nextAttempts: deferred.attempts,
         nextRetryAtMs: deferred.retryAtMs,
       });
@@ -311,9 +322,7 @@ export async function processDueSyncerRetry(
   }
 
   if (!(await isSyncerNoticeOwed(environment, recipient, notice, nowIso))) {
-    await clearSyncerNoticeRetry(environment, recipient, {
-      retryAtMs: retry.retryAt,
-    });
+    await clearSyncerNoticeRetry(environment, recipient, clearMatch);
     return;
   }
 
@@ -330,19 +339,21 @@ export async function processDueSyncerRetry(
       fetchImplementation: options.fetchImplementation,
     });
     transitionNotificationRetry(deliveryState, { tag: 'deliverySucceeded' });
-    await clearSyncerNoticeRetry(environment, recipient, {
-      retryAtMs: retry.retryAt,
-    });
+    await clearSyncerNoticeRetry(environment, recipient, clearMatch);
   } catch (error) {
     if (!isRetryableNotificationError(error)) {
       transitionNotificationRetry(deliveryState, {
         tag: 'deliveryFailedPermanent',
         reason: 'permanentError',
       });
-      await clearSyncerNoticeRetry(environment, recipient, {
-        retryAtMs: retry.retryAt,
-      });
-      await abandonExpiredSyncerNotice(environment, recipient, notice, nowIso);
+      const cleared = await clearSyncerNoticeRetry(
+        environment,
+        recipient,
+        clearMatch,
+      );
+      if (cleared) {
+        await abandonExpiredSyncerNotice(environment, recipient, notice, nowIso);
+      }
       logger.warn('space_syncer_notice_retry_abandoned', {
         space: retry.space,
         endpoint: retry.endpoint,
@@ -357,10 +368,14 @@ export async function processDueSyncerRetry(
       nowMs,
     });
     if (nextState.tag === 'expired') {
-      await clearSyncerNoticeRetry(environment, recipient, {
-        retryAtMs: retry.retryAt,
-      });
-      await abandonExpiredSyncerNotice(environment, recipient, notice, nowIso);
+      const cleared = await clearSyncerNoticeRetry(
+        environment,
+        recipient,
+        clearMatch,
+      );
+      if (cleared) {
+        await abandonExpiredSyncerNotice(environment, recipient, notice, nowIso);
+      }
       logger.warn('space_syncer_notice_expired', {
         space: retry.space,
         endpoint: retry.endpoint,
@@ -370,7 +385,7 @@ export async function processDueSyncerRetry(
 
     if (nextState.tag === 'scheduledForRetry') {
       await rescheduleSyncerNoticeRetry(environment, recipient, {
-        expectedRetryAtMs: retry.retryAt,
+        ...rescheduleGuard,
         nextAttempts: nextState.attempts,
         nextRetryAtMs: nextState.retryAtMs,
       });

@@ -2,6 +2,7 @@ import type { DidString, NsidString, RecordKeyString, SpaceAtUriString, SpaceRef
 import type { D1PreparedStatement } from '@cloudflare/workers-types';
 import type { Env } from '../../../env';
 import { buildRemoteNotifyOutboxStatements } from '../notifications/outbox';
+import { buildCrossSpaceBlobSqlGuard } from './blob-access';
 import type { PreparedSpaceCreate, PreparedSpaceUpdate, ResolvedSpaceBlobReference } from './validation';
 
 export const MAX_IN_CLAUSE_PARAMETERS = 80;
@@ -34,6 +35,7 @@ export type BuildApplyBatchInput = {
   readonly oplogEntries: readonly OplogInsertEntry[];
   readonly extraStatements: readonly D1PreparedStatement[];
   readonly includeRemoteNotifyOutbox: boolean;
+  readonly allowedCrossSpaceSources?: readonly string[] | null;
 };
 
 export type BuiltCasBatch = {
@@ -93,6 +95,31 @@ export function buildApplySpaceWritesBatch(
   const spaceUri = input.spaceReference.toString();
   const statements: D1PreparedStatement[] = [];
 
+  const uniqueBlobCids = collectUniqueReferencedBlobCids(input.finalRecordOutcomes);
+  const uniqueBlobCidsJson =
+    uniqueBlobCids.length > 0 ? JSON.stringify(uniqueBlobCids) : null;
+  const blobConditions: string[] = [];
+  const blobParameters: unknown[] = [];
+  if (uniqueBlobCidsJson !== null) {
+    // Use json_each(?) so atomic blob preconditions stay bounded in parameter
+    // count regardless of how many blobs a batch references.
+    blobConditions.push(
+      '(SELECT COUNT(DISTINCT cid) FROM blob WHERE did = ? AND cid IN (SELECT value FROM json_each(?))) = ?',
+    );
+    blobParameters.push(input.did, uniqueBlobCidsJson, uniqueBlobCids.length);
+    if (input.allowedCrossSpaceSources != null) {
+      const crossSpaceGuard = buildCrossSpaceBlobSqlGuard({
+        did: input.did,
+        allowedSourceSpaces: input.allowedCrossSpaceSources,
+        blobCidSource: { tag: 'jsonArray', blobCidsJson: uniqueBlobCidsJson },
+      });
+      blobConditions.push(crossSpaceGuard.clause);
+      blobParameters.push(...crossSpaceGuard.parameters);
+    }
+  }
+  const blobWhereSuffix =
+    blobConditions.length > 0 ? ` AND ${blobConditions.join(' AND ')}` : '';
+
   if (!input.spaceRepoExists) {
     if (input.isAuthoritySpace) {
       statements.push(
@@ -100,9 +127,26 @@ export function buildApplySpaceWritesBatch(
           .prepare(
             `INSERT OR IGNORE INTO space_repo (space, set_hash, rev, emptied_at)
              SELECT ?, NULL, NULL, NULL
-             WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)`,
+             WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)${blobWhereSuffix}`,
           )
-          .bind(spaceUri, spaceUri),
+          .bind(spaceUri, spaceUri, ...blobParameters),
+      );
+    } else if (blobConditions.length > 0) {
+      statements.push(
+        database
+          .prepare(
+            `INSERT OR IGNORE INTO space (uri, type, space_rev, created_at, deleted_at)
+             SELECT ?, ?, NULL, ?, NULL
+             WHERE ${blobConditions.join(' AND ')}`,
+          )
+          .bind(spaceUri, input.spaceReference.spaceType, input.nowIso, ...blobParameters),
+        database
+          .prepare(
+            `INSERT OR IGNORE INTO space_repo (space, set_hash, rev, emptied_at)
+             SELECT ?, NULL, NULL, NULL
+             WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)${blobWhereSuffix}`,
+          )
+          .bind(spaceUri, spaceUri, ...blobParameters),
       );
     } else {
       statements.push(
@@ -122,10 +166,6 @@ export function buildApplySpaceWritesBatch(
     }
   }
 
-  const uniqueBlobCids = collectUniqueReferencedBlobCids(input.finalRecordOutcomes);
-  const uniqueBlobCidsJson =
-    uniqueBlobCids.length > 0 ? JSON.stringify(uniqueBlobCids) : null;
-
   const casStatementIndex = statements.length;
   const casConditions: string[] = ['space = ?', 'rev IS ?'];
   const casParameters: unknown[] = [
@@ -139,13 +179,9 @@ export function buildApplySpaceWritesBatch(
     casConditions.push('EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)');
     casParameters.push(spaceUri);
   }
-  if (uniqueBlobCidsJson !== null) {
-    // Use json_each(?) so the atomic blob-existence precondition stays within 3
-    // bound parameters regardless of how many blobs a batch references.
-    casConditions.push(
-      '(SELECT COUNT(DISTINCT cid) FROM blob WHERE did = ? AND cid IN (SELECT value FROM json_each(?))) = ?',
-    );
-    casParameters.push(input.did, uniqueBlobCidsJson, uniqueBlobCids.length);
+  if (blobConditions.length > 0) {
+    casConditions.push(...blobConditions);
+    casParameters.push(...blobParameters);
   }
   statements.push(
     database
