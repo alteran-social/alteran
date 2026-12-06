@@ -61,7 +61,7 @@ import { SPACE_TEST_KEM_KEY_HEX, buildTestRepoStar, collectStreamBytes } from '.
 const SPECIFICATION_PATH = decodeURIComponent(
   new URL('../specs/quint/space_scopes_policies.qnt', import.meta.url).pathname,
 );
-const BASE_TIME_MS = 1_760_000_000_000;
+const BASE_TIME_MS = Math.max(Date.UTC(2030, 0, 1, 0, 0, 0), Date.now() + 24 * 60 * 60 * 1000);
 const AUTHORITY_KEY_HEX = '8b5e3d226b44c4c88fbd3d4529f6283fb2b20f6deee8a0b34e7f0a9b12d3e4f1';
 const ALICE_DID = 'did:plc:ewvi7nxzyoun6zhxrhs64oiz' as DidString;
 const BOB_DID = 'did:plc:z72i7hdynmk6r22z27h6tvur' as DidString;

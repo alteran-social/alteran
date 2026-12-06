@@ -42,7 +42,7 @@ const STOP_AFTER_CONFLICT_MESSAGE = '__alteran_stop_after_cas_conflict__';
 const TRACE_ABORT_MESSAGE = '__alteran_trace_aborted__';
 const TEN_DAYS_MILLISECONDS = 10 * 24 * 60 * 60 * 1000;
 const PRUNE_ADVANCE_MILLISECONDS = 73 * 60 * 60 * 1000;
-const BASE_EPOCH_MILLISECONDS = Date.UTC(2025, 0, 1, 0, 0, 0);
+const BASE_EPOCH_MILLISECONDS = Math.max(Date.UTC(2030, 0, 1, 0, 0, 0), Date.now() + 24 * 60 * 60 * 1000);
 
 type PendingActorOperation = {
   readonly kind: 'update' | 'putMem' | 'remMem' | 'delete' | 'write' | 'writer';
@@ -411,7 +411,7 @@ describe('Quint MBT: space_lifecycle_cas (two-phase D1 CAS concurrency)', () => 
     const clock = createVirtualClock(nextTraceEpochMilliseconds);
     try {
       for (const namedTrace of witnessTraces) {
-        nextTraceEpochMilliseconds += TEN_DAYS_MILLISECONDS;
+        nextTraceEpochMilliseconds = Math.max(nextTraceEpochMilliseconds, clock.now()) + TEN_DAYS_MILLISECONDS;
         await replayLifecycleTrace(sharedEnvironment, clock, nextTraceEpochMilliseconds, namedTrace.name, namedTrace.trace);
       }
     } finally {
@@ -425,7 +425,7 @@ describe('Quint MBT: space_lifecycle_cas (two-phase D1 CAS concurrency)', () => 
     const clock = createVirtualClock(nextTraceEpochMilliseconds);
     try {
       for (const namedTrace of randomTraces) {
-        nextTraceEpochMilliseconds += TEN_DAYS_MILLISECONDS;
+        nextTraceEpochMilliseconds = Math.max(nextTraceEpochMilliseconds, clock.now()) + TEN_DAYS_MILLISECONDS;
         await replayLifecycleTrace(sharedEnvironment, clock, nextTraceEpochMilliseconds, namedTrace.name, namedTrace.trace);
       }
     } finally {

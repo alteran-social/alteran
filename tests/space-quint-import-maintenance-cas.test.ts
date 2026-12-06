@@ -49,7 +49,7 @@ const TRACE_ABORT_MESSAGE = '__alteran_import_trace_aborted__';
 // 36h per symbolic Quint clock unit matches stagingTtl=1 (36h >= 1h) and retention=2 (36h < 72h <= 72h).
 const CLOCK_TICK_MILLISECONDS = 36 * 60 * 60 * 1000;
 const TRACE_EPOCH_STRIDE_MILLISECONDS = 10 * 24 * 60 * 60 * 1000;
-const BASE_EPOCH_MILLISECONDS = Date.UTC(2025, 0, 1, 0, 0, 0);
+const BASE_EPOCH_MILLISECONDS = Math.max(Date.UTC(2030, 0, 1, 0, 0, 0), Date.now() + 24 * 60 * 60 * 1000);
 
 const FULL_ACCESS_CONTEXT: AuthAccessContext = {
   credentialType: 'bearer', scope: AuthScope.Access, kind: 'full', accountStatus: 'active',
@@ -467,7 +467,7 @@ describe('Quint MBT: space_import_maintenance_cas (staged import FSM, Bugs 8/9 C
     const clock = createVirtualClock(nextTraceEpochMilliseconds);
     try {
       for (const namedTrace of witnessTraces) {
-        nextTraceEpochMilliseconds += TRACE_EPOCH_STRIDE_MILLISECONDS;
+        nextTraceEpochMilliseconds = Math.max(nextTraceEpochMilliseconds, clock.now()) + TRACE_EPOCH_STRIDE_MILLISECONDS;
         await replayImportMaintenanceTrace(sharedEnvironment, clock, nextTraceEpochMilliseconds, namedTrace.name, namedTrace.trace);
       }
     } finally {
@@ -481,7 +481,7 @@ describe('Quint MBT: space_import_maintenance_cas (staged import FSM, Bugs 8/9 C
     const clock = createVirtualClock(nextTraceEpochMilliseconds);
     try {
       for (const namedTrace of randomTraces) {
-        nextTraceEpochMilliseconds += TRACE_EPOCH_STRIDE_MILLISECONDS;
+        nextTraceEpochMilliseconds = Math.max(nextTraceEpochMilliseconds, clock.now()) + TRACE_EPOCH_STRIDE_MILLISECONDS;
         await replayImportMaintenanceTrace(sharedEnvironment, clock, nextTraceEpochMilliseconds, namedTrace.name, namedTrace.trace);
       }
     } finally {

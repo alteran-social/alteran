@@ -309,10 +309,10 @@ export function decodeStepLog(stateOrValue: ItfState | ItfValue): StepLog {
   };
 }
 
-function resolveExecutionBackend(explicitBackend?: QuintExecutionBackend): QuintExecutionBackend | undefined {
+function resolveExecutionBackend(explicitBackend?: QuintExecutionBackend): QuintExecutionBackend {
   if (explicitBackend !== undefined) return explicitBackend;
   const configured = Deno.env.get("QUINT_BACKEND");
-  if (!configured) return undefined;
+  if (!configured) return "typescript";
   if (configured !== "rust" && configured !== "typescript") {
     throw new Error(`Invalid QUINT_BACKEND="${configured}". Expected "rust" or "typescript".`);
   }
@@ -361,10 +361,10 @@ export async function generateWitnessItfTraces(
       "test",
       `--match=${match}`,
       `--seed=${seed}`,
+      `--backend=${backend}`,
       `--out-itf=${temporaryDirectory}/w_{test}_{seq}.itf.json`,
     ];
     if (options.main !== undefined) argumentsList.push(`--main=${options.main}`);
-    if (backend !== undefined) argumentsList.push(`--backend=${backend}`);
     argumentsList.push(specificationPath);
 
     await runQuintTraceCommand(argumentsList);
@@ -419,13 +419,13 @@ export async function generateRandomMbtTraces(
       `--max-samples=${maxSamples}`,
       `--n-traces=${traceCount}`,
       `--max-steps=${maxSteps}`,
+      `--backend=${backend}`,
       `--out-itf=${temporaryDirectory}/r_{seq}.itf.json`,
     ];
     if (options.main !== undefined) argumentsList.push(`--main=${options.main}`);
     if (options.init !== undefined) argumentsList.push(`--init=${options.init}`);
     if (options.step !== undefined) argumentsList.push(`--step=${options.step}`);
     if (options.observation !== undefined) argumentsList.push(`--observation=${options.observation}`);
-    if (backend !== undefined) argumentsList.push(`--backend=${backend}`);
     argumentsList.push(specificationPath);
 
     await runQuintTraceCommand(argumentsList);

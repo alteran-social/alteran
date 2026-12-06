@@ -29,9 +29,10 @@ import {
 } from './helpers/space-notifications';
 
 const SPECIFICATION_PATH = decodeURIComponent(new URL('../specs/quint/space_notifications_outbox.qnt', import.meta.url).pathname);
-const BASE_MILLISECONDS = 1_700_000_000_000;
+const BASE_MILLISECONDS = Math.max(Date.UTC(2030, 0, 1, 0, 0, 0), Date.now() + 24 * 60 * 60 * 1000);
+const TRACE_STRIDE_MILLISECONDS = 10 * 24 * 60 * 60 * 1000;
 const TICK_MILLISECONDS = 18 * 60 * 60 * 1000;
-const BASELINE_EXPIRES_ISO = new Date(BASE_MILLISECONDS + 365 * 24 * 60 * 60 * 1000).toISOString();
+const BASELINE_EXPIRES_ISO = new Date(BASE_MILLISECONDS + 3650 * 24 * 60 * 60 * 1000).toISOString();
 const LOCAL_SPACE_REFERENCE = SpaceRef.parse(LOCAL_SPACE_URI);
 const REMOTE_SPACE_REFERENCE = SpaceRef.parse(REMOTE_SPACE_URI);
 // Pre-seed 3 active registrations on SYNCER_ORIGIN so ep1 + ep2 hit the real 5/origin cap.
@@ -57,8 +58,8 @@ type RepoRetryDatabaseRow = { readonly repo: string; readonly space: string; rea
 type RegistrationDatabaseRow = { readonly endpoint: string; readonly token: string; readonly expiresAt: string; readonly expiryNotified: number };
 type SyncerRetryDatabaseRow = { readonly endpoint: string; readonly token: string; readonly noticeJson: string; readonly attempts: number; readonly retryAt: number; readonly expiresAt: number };
 
-const clockToMilliseconds = (clock: number): number => BASE_MILLISECONDS + clock * TICK_MILLISECONDS;
-const clockToIso = (clock: number): string => new Date(clockToMilliseconds(clock)).toISOString();
+const clockToMilliseconds = (clock: number, baseMilliseconds: number): number => baseMilliseconds + clock * TICK_MILLISECONDS;
+const clockToIso = (clock: number, baseMilliseconds: number): string => new Date(clockToMilliseconds(clock, baseMilliseconds)).toISOString();
 const tokenForEndpoint = (endpointName: string): string => `tok-${endpointName}`;
 const endpointFromToken = (token: string): string | null => (token === 'tok-ep1' ? 'ep1' : token === 'tok-ep2' ? 'ep2' : null);
 const fieldBoolean = (fields: Readonly<Record<string, ItfValue>>, name: string): boolean => itfAsBoolean(itfRecordField(fields, name, name), name);
@@ -186,11 +187,11 @@ async function seedBaselineOriginRegistrations(environment: Env): Promise<void> 
 
 async function assertDatabaseParity(
   environment: Env, state: ItfState, repoRevisionToTid: ReadonlyMap<number, string>,
-  spaceRevisionToTid: ReadonlyMap<number, string>, traceLabel: string,
+  spaceRevisionToTid: ReadonlyMap<number, string>, traceBaseMilliseconds: number, traceLabel: string,
 ): Promise<void> {
   const clock = itfAsNumber(state.variables.clock, 'clock');
   const spaceState = itfAsString(state.variables.spaceState, 'spaceState');
-  const nowMilliseconds = clockToMilliseconds(clock);
+  const nowMilliseconds = clockToMilliseconds(clock, traceBaseMilliseconds);
   const label = `${traceLabel}[state=${state.index}]`;
 
   const repoFields = itfAsRecord(state.variables.repoRetry, 'repoRetry');
@@ -213,7 +214,7 @@ async function assertDatabaseParity(
       const fields = itfAsRecord(state.variables[variableName], variableName);
       const matched = registrationRows.find((row: RegistrationDatabaseRow) => row.token === tokenForEndpoint(endpointName)) ?? null;
       if (!fieldBoolean(fields, 'exists')) expect(matched, `${label} ${endpointName} reg`).toBeNull();
-      else if (matched !== null) expect([matched.endpoint, matched.expiresAt, matched.expiryNotified], `${label} ${endpointName} reg`).toEqual([SYNCER_ORIGIN, clockToIso(fieldNumber(fields, 'expiresAt')), fieldBoolean(fields, 'expiryNotified') ? 1 : 0]);
+      else if (matched !== null) expect([matched.endpoint, matched.expiresAt, matched.expiryNotified], `${label} ${endpointName} reg`).toEqual([SYNCER_ORIGIN, clockToIso(fieldNumber(fields, 'expiresAt'), traceBaseMilliseconds), fieldBoolean(fields, 'expiryNotified') ? 1 : 0]);
       else expect(matched, `${label} ${endpointName} reg`).not.toBeNull();
     }
   }
@@ -240,7 +241,7 @@ async function assertDatabaseParity(
   if (!fieldBoolean(leaseFields, 'exists')) expect(leaseRow, `${label} lease`).toBeNull();
   else if (leaseRow !== null) {
     const expectedExpires = fieldNumber(leaseFields, 'expiresAt');
-    expect([leaseRow.owner, leaseRow.expiresAt], `${label} lease`).toEqual([fieldString(leaseFields, 'owner'), expectedExpires === -1 ? 0 : clockToMilliseconds(expectedExpires)]);
+    expect([leaseRow.owner, leaseRow.expiresAt], `${label} lease`).toEqual([fieldString(leaseFields, 'owner'), expectedExpires === -1 ? 0 : clockToMilliseconds(expectedExpires, traceBaseMilliseconds)]);
   } else expect(leaseRow, `${label} lease`).not.toBeNull();
 }
 
@@ -277,14 +278,14 @@ async function startSteppedCronSession(
   return session;
 }
 
-async function replayOutboxTrace(environment: Env, remoteDidDocument: Readonly<Record<string, unknown>>, namedTrace: NamedItfTrace): Promise<void> {
+async function replayOutboxTrace(environment: Env, remoteDidDocument: Readonly<Record<string, unknown>>, namedTrace: NamedItfTrace, traceBaseMilliseconds: number): Promise<void> {
   resetDidCacheForTests();
   resetSafeClientCachesForTests();
   resetSpaceTidStateForTests();
   await resetSpaceTables(environment);
   await setAccountState(environment, AUTHORITY_DID, { tag: 'active' });
 
-  const virtualClock: VirtualClock = createVirtualClock(BASE_MILLISECONDS);
+  const virtualClock: VirtualClock = createVirtualClock(traceBaseMilliseconds);
   const repoRevisionToTid = new Map<number, string>();
   const spaceRevisionToTid = new Map<number, string>();
   const inFlightRepoTasks = new Map<number, InFlightRepoTask>();
@@ -301,7 +302,7 @@ async function replayOutboxTrace(environment: Env, remoteDidDocument: Readonly<R
   try {
     await seedActiveMemberspace(environment, LOCAL_SPACE_URI);
     await seedBaselineOriginRegistrations(environment);
-    await assertDatabaseParity(environment, namedTrace.trace.states[0], repoRevisionToTid, spaceRevisionToTid, namedTrace.name);
+    await assertDatabaseParity(environment, namedTrace.trace.states[0], repoRevisionToTid, spaceRevisionToTid, traceBaseMilliseconds, namedTrace.name);
 
     for (let stateIndex = 1; stateIndex < namedTrace.trace.states.length; stateIndex += 1) {
       const previousState = namedTrace.trace.states[stateIndex - 1];
@@ -350,10 +351,10 @@ async function replayOutboxTrace(environment: Env, remoteDidDocument: Readonly<R
           break;
         }
         case 'registerOrRenewSyncer':
-          await putSyncerNotifyRegistration(environment, { space: LOCAL_SPACE_URI, endpoint: SYNCER_ORIGIN, token: tokenForEndpoint(step.target), expiresAt: clockToIso(currentClock + step.num1) });
+          await putSyncerNotifyRegistration(environment, { space: LOCAL_SPACE_URI, endpoint: SYNCER_ORIGIN, token: tokenForEndpoint(step.target), expiresAt: clockToIso(currentClock + step.num1, traceBaseMilliseconds) });
           break;
         case 'attemptOriginQuotaOverflow':
-          await expect(putSyncerNotifyRegistration(environment, { space: LOCAL_SPACE_URI, endpoint: SYNCER_ORIGIN, token: OVERFLOW_TOKEN, expiresAt: clockToIso(currentClock + 1) }))
+          await expect(putSyncerNotifyRegistration(environment, { space: LOCAL_SPACE_URI, endpoint: SYNCER_ORIGIN, token: OVERFLOW_TOKEN, expiresAt: clockToIso(currentClock + 1, traceBaseMilliseconds) }))
             .rejects.toThrow(step.outcome === 'spaceDeleted' ? SpaceDeleted : InvalidRequest);
           break;
         case 'claimLapsedAndStartWaitUntil': {
@@ -453,11 +454,11 @@ async function replayOutboxTrace(environment: Env, remoteDidDocument: Readonly<R
           await setAccountState(environment, AUTHORITY_DID, nextState);
           break;
         }
-        case 'tickClock': currentClock = step.num1; virtualClock.set(clockToMilliseconds(currentClock)); break;
+        case 'tickClock': currentClock = step.num1; virtualClock.set(clockToMilliseconds(currentClock, traceBaseMilliseconds)); break;
         case 'idleAtHorizon': break;
         default: throw new Error(`Unhandled Quint operation: ${step.operation}`);
       }
-      await assertDatabaseParity(environment, state, repoRevisionToTid, spaceRevisionToTid, namedTrace.name);
+      await assertDatabaseParity(environment, state, repoRevisionToTid, spaceRevisionToTid, traceBaseMilliseconds, namedTrace.name);
     }
   } finally {
     for (const task of inFlightRepoTasks.values()) { task.abort(); await task.completed; }
@@ -476,6 +477,7 @@ async function replayOutboxTrace(environment: Env, remoteDidDocument: Readonly<R
 describe('Quint MBT: space notifications outbox, retry FSMs, quotas, leases & cron races', () => {
   let environment: Env;
   let remoteDidDocument: Readonly<Record<string, unknown>>;
+  let nextTraceBaseMilliseconds = BASE_MILLISECONDS;
   beforeAll(async () => {
     environment = await createNotificationTestEnv();
     remoteDidDocument = await makeMockDidDocument(REMOTE_AUTHORITY_DID, WRITER_KEY_HEX, REMOTE_HOST_ORIGIN);
@@ -484,11 +486,11 @@ describe('Quint MBT: space notifications outbox, retry FSMs, quotas, leases & cr
   it('replays all Tier 1 witness races with exact D1 parity after every step', async () => {
     const traces = await generateWitnessItfTraces(SPECIFICATION_PATH, { seed: '0x1' });
     expect(traces.length).toBeGreaterThanOrEqual(7);
-    for (const namedTrace of traces) await replayOutboxTrace(environment, remoteDidDocument, namedTrace);
+    for (const namedTrace of traces) { nextTraceBaseMilliseconds += TRACE_STRIDE_MILLISECONDS; await replayOutboxTrace(environment, remoteDidDocument, namedTrace, nextTraceBaseMilliseconds); }
   });
   it('replays deterministic Tier 2 random MBT traces with exact D1 parity after every step', async () => {
     const traces = await generateRandomMbtTraces(SPECIFICATION_PATH, { seed: '0x29a', traces: 6, maxSamples: 30, maxSteps: 14 });
     expect(traces.length).toBeGreaterThanOrEqual(1);
-    for (const namedTrace of traces) await replayOutboxTrace(environment, remoteDidDocument, namedTrace);
+    for (const namedTrace of traces) { nextTraceBaseMilliseconds += TRACE_STRIDE_MILLISECONDS; await replayOutboxTrace(environment, remoteDidDocument, namedTrace, nextTraceBaseMilliseconds); }
   });
 });

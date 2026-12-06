@@ -37,7 +37,8 @@ const SPACE_TYPE = "com.example.files";
 const BASE_URL = "https://pds.myhost.com";
 const BLOB_MIME_TYPE = "application/octet-stream";
 const BLOB_BYTE_SIZE = 100;
-const BASE_TIME_MILLISECONDS = 1_760_000_000_000;
+const BASE_TIME_MILLISECONDS = Math.max(Date.UTC(2030, 0, 1, 0, 0, 0), Date.now() + 24 * 60 * 60 * 1000);
+const TRACE_STRIDE_MILLISECONDS = 24 * 60 * 60 * 1000;
 const TICK_MILLISECONDS = 3_600_000;
 const SPACE_URIS: Readonly<Record<string, SpaceRefString>> = {
   s1: `at:space/${USER_DID}/${SPACE_TYPE}/vaulta` as SpaceRefString,
@@ -182,12 +183,12 @@ async function launchStagedUpload(
   return { stage: "registered", beforeR2, beforePromote, responsePromise };
 }
 
-function tickToMilliseconds(tick: number): number | null {
-  return tick === -1 ? null : BASE_TIME_MILLISECONDS + tick * TICK_MILLISECONDS;
+function tickToMilliseconds(tick: number, traceBaseMilliseconds: number): number | null {
+  return tick === -1 ? null : traceBaseMilliseconds + tick * TICK_MILLISECONDS;
 }
 
 async function assertFullStorageParity(
-  environment: Env, fixtures: Readonly<Record<string, BlobFixture>>, itfState: ItfState, stepLabel: string,
+  environment: Env, fixtures: Readonly<Record<string, BlobFixture>>, itfState: ItfState, traceBaseMilliseconds: number, stepLabel: string,
 ): Promise<void> {
   const expectedUploadedAt: Readonly<Record<string, number>> = {
     b1: itfAsNumber(itfState.variables.b1UploadedAt, "b1UploadedAt"),
@@ -231,13 +232,13 @@ async function assertFullStorageParity(
         .bind(fixture.key).first<{ readonly deleted_at: number }>(),
       environment.ALTERAN_BLOBS.head(fixture.key),
     ]);
-    const expectedBlobTime = tickToMilliseconds(expectedUploadedAt[blobIdentifier]);
+    const expectedBlobTime = tickToMilliseconds(expectedUploadedAt[blobIdentifier], traceBaseMilliseconds);
     expect(blobRow?.uploaded_at ?? null, `${stepLabel}: blob ${blobIdentifier} uploaded_at`).toBe(expectedBlobTime);
     if (expectedBlobTime !== null) {
       expect(blobRow?.public_eligible, `${stepLabel}: blob ${blobIdentifier} public_eligible`).toBe(expectedPublicEligible[blobIdentifier] ? 1 : 0);
     }
-    expect(tombstoneRow?.deleted_at ?? null, `${stepLabel}: tombstone ${blobIdentifier}`).toBe(tickToMilliseconds(expectedTombstones[blobIdentifier]));
-    expect(r2Object?.uploaded.getTime() ?? null, `${stepLabel}: r2 ${blobIdentifier}`).toBe(tickToMilliseconds(expectedR2UploadedAt[blobIdentifier]));
+    expect(tombstoneRow?.deleted_at ?? null, `${stepLabel}: tombstone ${blobIdentifier}`).toBe(tickToMilliseconds(expectedTombstones[blobIdentifier], traceBaseMilliseconds));
+    expect(r2Object?.uploaded.getTime() ?? null, `${stepLabel}: r2 ${blobIdentifier}`).toBe(tickToMilliseconds(expectedR2UploadedAt[blobIdentifier], traceBaseMilliseconds));
   }
   expect(((usageQuery.results ?? []) as ReadonlyArray<{ readonly cid: string }>).map((row) => row.cid).sort(), `${stepLabel}: blob_usage`).toEqual(expectedUsageCids);
   expect(
@@ -266,9 +267,9 @@ function requireHandle<T>(collection: Map<string, T>, key: string, stepLabel: st
 }
 
 async function replayBlobIsolationTrace(
-  baseEnvironment: Env, fixtures: Readonly<Record<string, BlobFixture>>, namedTrace: NamedItfTrace,
+  baseEnvironment: Env, fixtures: Readonly<Record<string, BlobFixture>>, namedTrace: NamedItfTrace, traceBaseMilliseconds: number,
 ): Promise<void> {
-  const virtualClock = createVirtualClock(BASE_TIME_MILLISECONDS);
+  const virtualClock = createVirtualClock(traceBaseMilliseconds);
   const environment: Env = { ...baseEnvironment, ALTERAN_BLOBS: wrapR2BucketWithClock(baseEnvironment.ALTERAN_BLOBS, virtualClock) };
   const inFlightUploads = new Map<string, StagedUpload>();
   const pendingSpaceWrites = new Map<string, PendingSpaceWrite>();
@@ -309,7 +310,7 @@ async function replayBlobIsolationTrace(
           await setAccountState(environment, USER_DID, { tag: accountDeactivated ? "deactivated" : "active" });
           break;
         case "advanceClock":
-          virtualClock.set(BASE_TIME_MILLISECONDS + step.num1 * TICK_MILLISECONDS);
+          virtualClock.set(traceBaseMilliseconds + step.num1 * TICK_MILLISECONDS);
           break;
         case "uploadStartRegister":
           inFlightUploads.set(step.actor, await launchStagedUpload(environment, fixtures[step.target], await currentBearerHeaders(), stepLabel));
@@ -426,7 +427,7 @@ async function replayBlobIsolationTrace(
         default:
           throw new Error(`Unhandled Quint operation "${step.operation}" at ${stepLabel}`);
       }
-      await assertFullStorageParity(environment, fixtures, itfState, stepLabel);
+      await assertFullStorageParity(environment, fixtures, itfState, traceBaseMilliseconds, stepLabel);
     }
   } finally {
     const cleanupError = new Error("Trace ended with unfinished staged upload");
@@ -443,6 +444,7 @@ async function replayBlobIsolationTrace(
 describe("Quint MBT: Domain 1 blob privacy isolation, cross-space links & dual-table GC", () => {
   let baseEnvironment: Env | null = null;
   let fixtures: Readonly<Record<string, BlobFixture>> = {};
+  let nextTraceBaseMilliseconds = BASE_TIME_MILLISECONDS;
 
   beforeAll(async () => {
     baseEnvironment = await makeEnv({
@@ -458,7 +460,10 @@ describe("Quint MBT: Domain 1 blob privacy isolation, cross-space links & dual-t
     if (baseEnvironment === null) throw new Error("Miniflare environment was not initialized");
     const witnessTraces = await generateWitnessItfTraces(SPECIFICATION_PATH, { seed: "0x1" });
     expect(witnessTraces.length).toBeGreaterThanOrEqual(4);
-    for (const witnessTrace of witnessTraces) await replayBlobIsolationTrace(baseEnvironment, fixtures, witnessTrace);
+    for (const witnessTrace of witnessTraces) {
+      nextTraceBaseMilliseconds += TRACE_STRIDE_MILLISECONDS;
+      await replayBlobIsolationTrace(baseEnvironment, fixtures, witnessTrace, nextTraceBaseMilliseconds);
+    }
   });
 
   it("replays Tier 2 deterministic random Quint MBT traces against real D1/R2", async () => {
@@ -467,6 +472,9 @@ describe("Quint MBT: Domain 1 blob privacy isolation, cross-space links & dual-t
       seed: "0x101", traces: 5, maxSamples: 25, maxSteps: 15,
     });
     expect(randomTraces.length).toBeGreaterThanOrEqual(1);
-    for (const randomTrace of randomTraces) await replayBlobIsolationTrace(baseEnvironment, fixtures, randomTrace);
+    for (const randomTrace of randomTraces) {
+      nextTraceBaseMilliseconds += TRACE_STRIDE_MILLISECONDS;
+      await replayBlobIsolationTrace(baseEnvironment, fixtures, randomTrace, nextTraceBaseMilliseconds);
+    }
   });
 });

@@ -50,7 +50,8 @@ import { createRoutedPublicFetch, jsonResponse, withStubbedGlobalFetch } from '.
 const SPECIFICATION_PATH = decodeURIComponent(
   new URL('../specs/quint/space_auth_credentials.qnt', import.meta.url).pathname,
 );
-const BASE_TIME_SECONDS = 1_760_000_000;
+const BASE_TIME_SECONDS = Math.floor(Math.max(Date.UTC(2030, 0, 1, 0, 0, 0), Date.now() + 24 * 60 * 60 * 1000) / 1000);
+const TRACE_STRIDE_SECONDS = 86_400;
 const TICK_SECONDS = 5;
 const AUTH_KEY_HEX = '8b5e3d226b44c4c88fbd3d4529f6283fb2b20f6deee8a0b34e7f0a9b12d3e4f1';
 const BOB_KEY_HEX = '2f3b5c7d9e1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c';
@@ -200,10 +201,10 @@ async function assertSyncerRegParity(environment: Env, state: ItfState, space: s
 
 async function replayVerifyToken(
   environment: Env, cryptoBundle: CryptoBundle, step: StepLog, state: ItfState, nowSeconds: number,
-  issuedTokens: Map<string, string>, resolveSigningKey: (did: string) => Promise<string | null>,
+  traceBaseSeconds: number, issuedTokens: Map<string, string>, resolveSigningKey: (did: string) => Promise<string | null>,
 ): Promise<void> {
   const key = `${step.target}:${step.actor}:${step.arg1}`;
-  const expSeconds = BASE_TIME_SECONDS + step.num1 * TICK_SECONDS;
+  const expSeconds = traceBaseSeconds + step.num1 * TICK_SECONDS;
   const iatSeconds = expSeconds - TICK_SECONDS;
   let token = step.arg2 === 'replay' ? issuedTokens.get(key) : undefined;
   if (token === undefined) {
@@ -286,13 +287,13 @@ async function replayUseCredential(
 }
 
 async function replayTrace(
-  environment: Env, clock: VirtualClock, cryptoBundle: CryptoBundle, trace: ItfTrace,
+  environment: Env, clock: VirtualClock, cryptoBundle: CryptoBundle, trace: ItfTrace, traceBaseSeconds: number,
 ): Promise<void> {
   resetClientAttestationCachesForTests();
   resetDidCacheForTests();
   resetSafeClientCachesForTests();
   await resetSpaceTables(environment);
-  clock.set(BASE_TIME_SECONDS * 1000);
+  clock.set(traceBaseSeconds * 1000);
   await setAccountState(environment, AUTH_DID, { tag: 'active' });
   await seedSpace(environment, SPACE_S1, 'memberAllowedApp1');
 
@@ -311,7 +312,7 @@ async function replayTrace(
       const nowSeconds = Math.floor(clock.now() / 1000);
 
       if (step.operation === 'idle') continue;
-      if (step.operation === 'jumpClock') { clock.set((BASE_TIME_SECONDS + step.num1 * TICK_SECONDS) * 1000); continue; }
+      if (step.operation === 'jumpClock') { clock.set((traceBaseSeconds + step.num1 * TICK_SECONDS) * 1000); continue; }
       if (step.operation === 'setHostStatus') { await setAccountState(environment, AUTH_DID, mapAccountState(step.arg1)); continue; }
       if (step.operation === 'setupSpace') { managedModes.set(step.target, step.arg1 === 'managedOutage' ? 'outage' : 'allow'); await seedSpace(environment, mapSpaceUri(step.target), step.arg1); continue; }
       if (step.operation === 'pruneEmptySpaceRepo') { await environment.ALTERAN_DB.prepare('DELETE FROM space_repo WHERE space = ?').bind(mapSpaceUri(step.target)).run(); continue; }
@@ -323,7 +324,7 @@ async function replayTrace(
         continue;
       }
       if (step.operation === 'mintSpaceCred') {
-        const expSeconds = BASE_TIME_SECONDS + step.num1 * TICK_SECONDS;
+        const expSeconds = traceBaseSeconds + step.num1 * TICK_SECONDS;
         const realJti = `${step.target}-${step.arg1}`;
         const token = await signEs256kJwt(cryptoBundle.authorityKey, { typ: SPACE_CREDENTIAL_TYP, kid: '#atproto' }, {
           iss: AUTH_DID, sub: mapSpaceUri(step.target), cnf: { kid: cryptoBundle.credentialKeypair.did() }, iat: expSeconds - 2 * TICK_SECONDS, exp: expSeconds, jti: realJti,
@@ -352,7 +353,7 @@ async function replayTrace(
         continue;
       }
       if (step.operation === 'useSpaceCredential') { await replayUseCredential(environment, clock, cryptoBundle, step, credentials, resolveSigningKey); continue; }
-      if (step.operation === 'verifyToken') { await replayVerifyToken(environment, cryptoBundle, step, state, nowSeconds, issuedTokens, resolveSigningKey); continue; }
+      if (step.operation === 'verifyToken') { await replayVerifyToken(environment, cryptoBundle, step, state, nowSeconds, traceBaseSeconds, issuedTokens, resolveSigningKey); continue; }
       if (step.operation === 'authorizeSpaceSync') {
         const spaceUri = mapSpaceUri(step.target);
         const appName = step.arg1 === 'app1' || step.arg1 === 'app1BadSig' ? 'app1' : step.arg1 === 'app2' ? 'app2' : 'none';
@@ -472,13 +473,20 @@ describe('Quint MBT: space_auth_credentials (replay nonces, revocations & author
       expect(await isSpaceCredentialRevoked(environment, SPACE_S1, verifiedCredential.jti, clock.now() + SPACE_CREDENTIAL_REVOCATION_TTL_MS - 1_000)).toBe(true);
       expect(await pruneExpiredRevokedSpaceCredentials(environment, clock.now() + SPACE_CREDENTIAL_REVOCATION_TTL_MS)).toBe(1);
 
+      let nextTraceBaseSeconds = BASE_TIME_SECONDS;
       const witnessTraces = await generateWitnessItfTraces(SPECIFICATION_PATH, { seed: '0x1' });
       expect(witnessTraces.length).toBeGreaterThanOrEqual(5);
-      for (const namedTrace of witnessTraces) await replayTrace(environment, clock, cryptoBundle, namedTrace.trace);
+      for (const namedTrace of witnessTraces) {
+        nextTraceBaseSeconds += TRACE_STRIDE_SECONDS;
+        await replayTrace(environment, clock, cryptoBundle, namedTrace.trace, nextTraceBaseSeconds);
+      }
 
       const randomTraces = await generateRandomMbtTraces(SPECIFICATION_PATH, { seed: '0xa074c1', traces: 5, maxSamples: 30, maxSteps: 14 });
       expect(randomTraces.length).toBeGreaterThanOrEqual(1);
-      for (const namedTrace of randomTraces) await replayTrace(environment, clock, cryptoBundle, namedTrace.trace);
+      for (const namedTrace of randomTraces) {
+        nextTraceBaseSeconds += TRACE_STRIDE_SECONDS;
+        await replayTrace(environment, clock, cryptoBundle, namedTrace.trace, nextTraceBaseSeconds);
+      }
     } finally {
       clock.restore();
     }

@@ -205,7 +205,7 @@ async function discoverSpecifications(
 
 function resolveTestBackendArguments(): readonly string[] {
   const configuredBackend = Deno.env.get("QUINT_BACKEND");
-  if (!configuredBackend) return [];
+  if (!configuredBackend) return ["--backend=typescript"];
   if (configuredBackend !== "rust" && configuredBackend !== "typescript") {
     throw new Error(`Invalid QUINT_BACKEND="${configuredBackend}". Expected "rust" or "typescript".`);
   }
