@@ -14,5 +14,5 @@
     "types": ["@cloudflare/workers-types"]
   },
   "include": [".astro/types.d.ts", "**/*"],
-  "exclude": ["dist", "atproto", "social-app", "atproto-website"]
+  "exclude": ["dist", "_apalache-out", "atproto", "social-app", "atproto-website"]
 }
