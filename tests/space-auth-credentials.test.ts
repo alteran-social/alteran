@@ -121,39 +121,29 @@ describe('authorizeSpaceSync precedence, baseline policies, and registration lif
     const mockFetch = makeSpaceExternalFetch({ clientJwks: [publicJwk] });
     const resolveSigningKey = async (did: string) =>
       did === AUTHORITY_DID ? authorityKey.did() : did === BOB_DID ? memberKey.did() : null;
-
-    await expect(
+    const callAuthorize = (
+      extra: Readonly<Record<string, unknown>>,
+      fetchImplementation: typeof fetch = mockFetch,
+    ) =>
       authorizeSpaceSync(
         env,
-        parseAuthorizeSpaceSyncBody({ space, credentialKey: credentialKeypair.did() }),
-        { fetchImplementation: mockFetch, resolveSigningKey },
-      ),
-    ).rejects.toThrow(SpaceNotFound);
+        parseAuthorizeSpaceSyncBody({
+          space,
+          credentialKey: credentialKeypair.did(),
+          ...extra,
+        }),
+        { fetchImplementation, resolveSigningKey },
+      );
+
+    await expect(callAuthorize({})).rejects.toThrow(SpaceNotFound);
 
     const authorityDelegation = await mintDelegationToken(env, spaceRef);
-    await expect(
-      authorizeSpaceSync(
-        env,
-        parseAuthorizeSpaceSyncBody({
-          space,
-          credentialKey: credentialKeypair.did(),
-          delegationToken: authorityDelegation,
-        }),
-        { fetchImplementation: mockFetch, resolveSigningKey },
-      ),
-    ).rejects.toThrow(AppNotAuthorized);
-
-    await expect(
-      authorizeSpaceSync(
-        env,
-        parseAuthorizeSpaceSyncBody({
-          space,
-          credentialKey: credentialKeypair.did(),
-          delegationToken: authorityDelegation,
-        }),
-        { fetchImplementation: mockFetch, resolveSigningKey },
-      ),
-    ).rejects.toThrow(InvalidDelegationToken);
+    await expect(callAuthorize({ delegationToken: authorityDelegation })).rejects.toThrow(
+      AppNotAuthorized,
+    );
+    await expect(callAuthorize({ delegationToken: authorityDelegation })).rejects.toThrow(
+      InvalidDelegationToken,
+    );
 
     const memberEnv: Env = { ...env, PDS_DID: BOB_DID, REPO_SIGNING_KEY: MEMBER_KEY_HEX };
     const memberDelegation = await mintDelegationToken(memberEnv, spaceRef, {
@@ -180,31 +170,16 @@ describe('authorizeSpaceSync precedence, baseline policies, and registration lif
     });
     const notify = { endpoint: SYNCER_ENDPOINT, token: 'sync-secret' };
 
-    const authorized = await authorizeSpaceSync(
-      env,
-      parseAuthorizeSpaceSyncBody({
-        space,
-        credentialKey: credentialKeypair.did(),
-        delegationToken: memberDelegation,
-        clientAttestation: attestation,
-        notify,
-      }),
-      { fetchImplementation: confirmFetch, resolveSigningKey },
+    const authorized = await callAuthorize(
+      { delegationToken: memberDelegation, clientAttestation: attestation, notify },
+      confirmFetch,
     );
     expect(authorized.credential.split('.')).toHaveLength(3);
     expect(confirmCount).toBe(1);
     expect(await getSyncerNotifyRegistration(env, space, notify)).not.toBeNull();
 
     await expect(
-      authorizeSpaceSync(
-        env,
-        parseAuthorizeSpaceSyncBody({
-          space,
-          credentialKey: credentialKeypair.did(),
-          clientAttestation: 'malformed-attestation',
-        }),
-        { fetchImplementation: confirmFetch, resolveSigningKey },
-      ),
+      callAuthorize({ clientAttestation: 'malformed-attestation' }, confirmFetch),
     ).rejects.toThrow(InvalidClientAttestation);
   });
 
@@ -222,33 +197,37 @@ describe('authorizeSpaceSync precedence, baseline policies, and registration lif
     const resolveSigningKey = async (did: string) =>
       did === AUTHORITY_DID ? authorityKey.did() : did === BOB_DID ? memberKey.did() : null;
 
-    const outageFetch = makeSpaceExternalFetch({
-      managingDecision: { status: 500, body: { error: 'Down' } },
-    });
-    const authorityDelegation = await mintDelegationToken(env, spaceRef);
-    const authorityResult = await authorizeSpaceSync(
-      env,
-      parseAuthorizeSpaceSyncBody({
-        space,
-        credentialKey: credentialKeypair.did(),
-        delegationToken: authorityDelegation,
-        notify,
-      }),
-      { fetchImplementation: outageFetch, resolveSigningKey },
-    );
-    expect(authorityResult.credential).toBeTruthy();
-
-    const memberDelegation1 = await mintDelegationToken(memberEnv, spaceRef, { issuerDid: BOB_DID });
-    await expect(
+    const runAuthorize = (
+      delegationToken: string,
+      fetchImplementation: typeof fetch,
+      overrideNotify?: { readonly endpoint: string; readonly token: string },
+    ) =>
       authorizeSpaceSync(
         env,
         parseAuthorizeSpaceSyncBody({
           space,
           credentialKey: credentialKeypair.did(),
-          delegationToken: memberDelegation1,
-          notify,
+          delegationToken,
+          ...(overrideNotify !== undefined ? { notify: overrideNotify } : {}),
         }),
-        { fetchImplementation: outageFetch, resolveSigningKey },
+        { fetchImplementation, resolveSigningKey },
+      );
+
+    const outageFetch = makeSpaceExternalFetch({
+      managingDecision: { status: 500, body: { error: 'Down' } },
+    });
+    const authorityResult = await runAuthorize(
+      await mintDelegationToken(env, spaceRef),
+      outageFetch,
+      notify,
+    );
+    expect(authorityResult.credential).toBeTruthy();
+
+    await expect(
+      runAuthorize(
+        await mintDelegationToken(memberEnv, spaceRef, { issuerDid: BOB_DID }),
+        outageFetch,
+        notify,
       ),
     ).rejects.toThrow(UpstreamFailure);
     expect(await getSyncerNotifyRegistration(env, space, notify)).not.toBeNull();
@@ -270,17 +249,11 @@ describe('authorizeSpaceSync precedence, baseline policies, and registration lif
     const denyFetch = makeSpaceExternalFetch({
       managingDecision: { status: 200, body: { read: false, write: false } },
     });
-    const memberDelegation2 = await mintDelegationToken(memberEnv, spaceRef, { issuerDid: BOB_DID });
     await expect(
-      authorizeSpaceSync(
-        env,
-        parseAuthorizeSpaceSyncBody({
-          space,
-          credentialKey: credentialKeypair.did(),
-          delegationToken: memberDelegation2,
-          notify,
-        }),
-        { fetchImplementation: denyFetch, resolveSigningKey },
+      runAuthorize(
+        await mintDelegationToken(memberEnv, spaceRef, { issuerDid: BOB_DID }),
+        denyFetch,
+        notify,
       ),
     ).rejects.toThrow(SpaceNotFound);
     expect(await getSyncerNotifyRegistration(env, space, notify)).toBeNull();
@@ -289,19 +262,62 @@ describe('authorizeSpaceSync precedence, baseline policies, and registration lif
       managingDecision: { status: 200, body: { read: true, write: true } },
       confirmBehavior: 'wrong',
     });
-    const memberDelegation3 = await mintDelegationToken(memberEnv, spaceRef, { issuerDid: BOB_DID });
     await expect(
-      authorizeSpaceSync(
-        env,
-        parseAuthorizeSpaceSyncBody({
-          space,
-          credentialKey: credentialKeypair.did(),
-          delegationToken: memberDelegation3,
-          notify,
-        }),
-        { fetchImplementation: wrongConfirmFetch, resolveSigningKey },
+      runAuthorize(
+        await mintDelegationToken(memberEnv, spaceRef, { issuerDid: BOB_DID }),
+        wrongConfirmFetch,
+        notify,
       ),
     ).rejects.toThrow(RegistrationNotConfirmed);
+  });
+
+  it('throws SpaceDeleted when space is concurrently deleted during managed checkAccess with or without notify', async () => {
+    const { env, authorityKey, memberKey, credentialKeypair } = await setupSpaceTestEnv();
+    const memberEnv: Env = { ...env, PDS_DID: BOB_DID, REPO_SIGNING_KEY: MEMBER_KEY_HEX };
+    const resolveSigningKey = async (did: string) =>
+      did === AUTHORITY_DID ? authorityKey.did() : did === BOB_DID ? memberKey.did() : null;
+
+    for (const withNotify of [false, true] as const) {
+      const { space } = await createHostedSpace(env, {
+        authorityDid: AUTHORITY_DID,
+        spaceType: SPACE_TYPE,
+        skey: withNotify ? 'delete-race-notify' : 'delete-race-no-notify',
+        policy: { $type: MANAGED_SPACE_POLICY_TYPE, managingApp: MANAGING_APP_REF },
+      });
+      const spaceReference = SpaceRef.parse(space);
+      const notify = withNotify
+        ? { endpoint: SYNCER_ENDPOINT, token: 'race-token' }
+        : undefined;
+      const baseFetch = makeSpaceExternalFetch({
+        managingDecision: { status: 200, body: { read: true, write: true } },
+      });
+      const racingFetch: typeof fetch = async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.pathname === '/xrpc/com.atproto.managedspace.checkAccess') {
+          await deleteHostedSpace(env, { spaceReference });
+        }
+        return baseFetch(input, init);
+      };
+
+      await expect(
+        authorizeSpaceSync(
+          env,
+          parseAuthorizeSpaceSyncBody({
+            space,
+            credentialKey: credentialKeypair.did(),
+            delegationToken: await mintDelegationToken(memberEnv, spaceReference, {
+              issuerDid: BOB_DID,
+            }),
+            ...(notify !== undefined ? { notify } : {}),
+          }),
+          { fetchImplementation: racingFetch, resolveSigningKey },
+        ),
+      ).rejects.toThrow(SpaceDeleted);
+
+      if (notify !== undefined) {
+        expect(await getSyncerNotifyRegistration(env, space, notify)).toBeNull();
+      }
+    }
   });
 });
 
@@ -410,10 +426,7 @@ describe('writer-set CAS, listWriters cursor invariant, and account status/scope
     expect((await updateDeactivated.json()).error).toBe('AccountDeactivated');
 
     const authDeactivated = await authorizeSpaceSyncPost(
-      postContext(env, 'com.atproto.space.authorizeSpaceSync', {
-        space,
-        credentialKey: credentialKeypair.did(),
-      }),
+      postContext(env, 'com.atproto.space.authorizeSpaceSync', { space, credentialKey: credentialKeypair.did() }),
     );
     expect(authDeactivated.status).toBe(400);
     expect((await authDeactivated.json()).error).toBe('RepoDeactivated');
@@ -426,10 +439,7 @@ describe('writer-set CAS, listWriters cursor invariant, and account status/scope
     expect((await deleteTakendown.json()).error).toBe('AccountTakedown');
 
     const authTakendown = await authorizeSpaceSyncPost(
-      postContext(env, 'com.atproto.space.authorizeSpaceSync', {
-        space,
-        credentialKey: credentialKeypair.did(),
-      }),
+      postContext(env, 'com.atproto.space.authorizeSpaceSync', { space, credentialKey: credentialKeypair.did() }),
     );
     expect(authTakendown.status).toBe(400);
     expect((await authTakendown.json()).error).toBe('RepoTakendown');
@@ -446,18 +456,13 @@ describe('writer-set CAS, listWriters cursor invariant, and account status/scope
     expect(oauthCreateResponse.status).toBe(403);
     expect((await oauthCreateResponse.json()).error).toBe('ScopeMissingError');
 
-    const getOk = await getSpaceGet(
-      getContext(env, 'com.atproto.space.getSpace', { space }, token),
-    );
+    const getOk = await getSpaceGet(getContext(env, 'com.atproto.space.getSpace', { space }, token));
     expect(getOk.headers.get('cache-control')).toBe('private, no-store');
     expect(getOk.headers.get('vary')).toBe('Authorization');
 
     // Invalid schema body on authorizeSpaceSync returns 400 InvalidRequest AND consumes per-IP rate limit.
     const badSchema = await authorizeSpaceSyncPost(
-      postContext(env, 'com.atproto.space.authorizeSpaceSync', {
-        space,
-        credentialKey: 'not-a-did-key',
-      }),
+      postContext(env, 'com.atproto.space.authorizeSpaceSync', { space, credentialKey: 'not-a-did-key' }),
     );
     expect(badSchema.status).toBe(400);
     expect((await badSchema.json()).error).toBe('InvalidRequest');

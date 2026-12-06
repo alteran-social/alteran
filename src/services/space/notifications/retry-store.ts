@@ -104,12 +104,23 @@ export async function upsertRepoUpdateRetry(
     readonly retryAtMs: number;
     readonly expiresAtMs: number;
   },
-): Promise<void> {
+): Promise<boolean> {
   const dataBase64 = toBase64(input.data, 'base64');
-  await environment.ALTERAN_DB.prepare(
+  // Skip inserting when space_writer already holds an equal or newer repo_rev
+  // so a slower local write hitting a retryable error after a superseding write
+  // succeeded and cleared the queue cannot resurrect a stale retry row.
+  const result = await environment.ALTERAN_DB.prepare(
     `INSERT INTO space_notification_retry (
        repo, space, repo_rev, data, attempts, retry_at, expires_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     )
+     SELECT ?, ?, ?, ?, ?, ?, ?
+     WHERE NOT EXISTS (
+       SELECT 1
+       FROM space_writer
+       WHERE space = ?
+         AND did = ?
+         AND repo_rev >= ?
+     )
      ON CONFLICT(repo, space) DO UPDATE SET
        repo_rev = excluded.repo_rev,
        data = excluded.data,
@@ -126,8 +137,12 @@ export async function upsertRepoUpdateRetry(
       input.attempts,
       Math.floor(input.retryAtMs),
       Math.floor(input.expiresAtMs),
+      input.space,
+      input.repo,
+      input.repoRev,
     )
     .run();
+  return extractChangedRows(result) === 1;
 }
 
 export async function rescheduleRepoUpdateRetry(
@@ -235,7 +250,7 @@ export async function clearSyncerNoticeRetry(
     readonly noticeJson?: string;
     readonly attempts?: number;
   },
-): Promise<void> {
+): Promise<boolean> {
   const conditions: string[] = ['space = ?', 'endpoint = ?', 'token = ?'];
   const bindings: Array<string | number> = [
     recipient.space,
@@ -254,11 +269,12 @@ export async function clearSyncerNoticeRetry(
     conditions.push('attempts = ?');
     bindings.push(match.attempts);
   }
-  await environment.ALTERAN_DB.prepare(
+  const result = await environment.ALTERAN_DB.prepare(
     `DELETE FROM space_syncer_notification_retry WHERE ${conditions.join(' AND ')}`,
   )
     .bind(...bindings)
     .run();
+  return extractChangedRows(result) > 0;
 }
 
 export async function rescheduleSyncerNoticeRetry(

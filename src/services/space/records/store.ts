@@ -6,9 +6,11 @@ import type {
   RecordKeyString,
   SpaceAtUriString,
   SpaceRef,
+  SpaceRefString,
 } from '@atproto/syntax';
 import type { D1PreparedStatement } from '@cloudflare/workers-types';
 import type { Env } from '../../../env';
+import type { AuthAccessContext } from '../../../lib/auth-scope';
 import {
   BlobNotFound,
   RecordAlreadyExists,
@@ -16,6 +18,11 @@ import {
   SpaceConflictError,
   SpaceNotFound,
 } from '../../../lib/space/errors';
+import {
+  type CrossSpaceBlobPolicy,
+  assertCrossSpaceBlobLinksAllowed,
+  resolveCrossSpaceBlobPolicy,
+} from './blob-access';
 import {
   type FinalRecordOutcome,
   MAX_IN_CLAUSE_PARAMETERS,
@@ -52,6 +59,8 @@ export type ApplySpaceWritesOptions = {
     context: ExtraBatchStatementContext,
   ) => readonly D1PreparedStatement[];
   readonly includeRemoteNotifyOutbox?: boolean;
+  readonly access?: AuthAccessContext;
+  readonly signal?: AbortSignal;
   readonly nowMs?: number;
 };
 
@@ -156,6 +165,32 @@ function collectWriteBlobCids(writes: readonly PreparedSpaceWrite[]): readonly s
   return Array.from(uniqueCids);
 }
 
+function resolveWritesCrossSpacePolicy(
+  writes: readonly PreparedSpaceWrite[],
+  targetSpace: SpaceRefString,
+  explicitAccess?: AuthAccessContext,
+): CrossSpaceBlobPolicy {
+  if (explicitAccess?.isFullAccess) {
+    return { tag: 'unrestricted' };
+  }
+  let boundedAccess: AuthAccessContext | undefined =
+    explicitAccess && !explicitAccess.isFullAccess ? explicitAccess : undefined;
+  const observedSpaces = new Set<string>();
+
+  for (const write of writes) {
+    if (write.action === 'delete') continue;
+    for (const blob of write.blobs) {
+      if (blob.crossSpacePolicy?.tag === 'bounded') {
+        boundedAccess ??= blob.crossSpacePolicy.access;
+        for (const allowedSpace of blob.crossSpacePolicy.allowedSourceSpaces) {
+          observedSpaces.add(allowedSpace);
+        }
+      }
+    }
+  }
+  return resolveCrossSpaceBlobPolicy(boundedAccess, targetSpace, Array.from(observedSpaces));
+}
+
 export async function applySpaceWrites(
   environment: Env,
   did: DidString,
@@ -179,12 +214,19 @@ export async function applySpaceWrites(
     options.includeRemoteNotifyOutbox ?? !isAuthoritySpace;
   const uniqueTargetUris = Array.from(new Set(writes.map((write) => write.uri)));
   const referencedBlobCids = collectWriteBlobCids(writes);
+  let crossSpacePolicy = resolveWritesCrossSpacePolicy(writes, spaceUri, options.access);
+  if (options.access && !options.access.isFullAccess && referencedBlobCids.length > 0) {
+    crossSpacePolicy = await assertCrossSpaceBlobLinksAllowed(environment, {
+      did,
+      targetSpace: spaceUri,
+      blobCids: referencedBlobCids,
+      access: options.access,
+      onDenied: 'notFound',
+      signal: options.signal,
+    });
+  }
 
   for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
-    if (attempt > 0 && referencedBlobCids.length > 0) {
-      await assertAllBlobsStillPresent(environment, did, referencedBlobCids);
-    }
-
     const [spaceResult, repoResult] = await environment.ALTERAN_DB.batch([
       environment.ALTERAN_DB.prepare(
         'SELECT uri, deleted_at FROM space WHERE uri = ? LIMIT 1',
@@ -316,16 +358,30 @@ export async function applySpaceWrites(
         oplogEntries,
         extraStatements,
         includeRemoteNotifyOutbox,
+        allowedCrossSpaceSources:
+          crossSpacePolicy.tag === 'bounded'
+            ? crossSpacePolicy.allowedSourceSpaces
+            : null,
       },
     );
 
     const results = await environment.ALTERAN_DB.batch([...statements]);
     if (extractChangedRows(results[casStatementIndex]) === 1) {
-      return {
-        rev: nextRev,
-        setHash: nextSetHash,
-        data: nextData,
-      };
+      return { rev: nextRev, setHash: nextSetHash, data: nextData };
+    }
+
+    if (referencedBlobCids.length > 0) {
+      await assertAllBlobsStillPresent(environment, did, referencedBlobCids);
+      if (crossSpacePolicy.tag === 'bounded') {
+        crossSpacePolicy = await assertCrossSpaceBlobLinksAllowed(environment, {
+          did,
+          targetSpace: spaceUri,
+          blobCids: referencedBlobCids,
+          access: crossSpacePolicy.access,
+          onDenied: 'notFound',
+          signal: options.signal,
+        });
+      }
     }
 
     if (attempt < MAX_CAS_ATTEMPTS - 1) {

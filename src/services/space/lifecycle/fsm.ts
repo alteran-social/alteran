@@ -1,5 +1,6 @@
 import { SpaceAlreadyExists, SpaceNotFound } from '../../../lib/space/errors';
 import {
+  MEMBER_SPACE_POLICY_TYPE,
   type SpacePolicy,
   areMembersPublished,
 } from '../policies/policy-validation';
@@ -98,7 +99,9 @@ export function transitionSpaceLifecycle(
               tag: 'policyUpdated',
               previousPolicy: state.policy,
               nextPolicy: event.policy,
-              discardMembers: state.policy.$type !== event.policy.$type,
+              discardMembers:
+                state.policy.$type === MEMBER_SPACE_POLICY_TYPE &&
+                event.policy.$type !== MEMBER_SPACE_POLICY_TYPE,
               memberPublishChanged:
                 areMembersPublished(state.policy) !==
                 areMembersPublished(event.policy),

@@ -1,15 +1,22 @@
 import { describe, it } from './helpers/bdd';
 import { expect } from '@std/expect';
+import { P256Keypair } from '@atproto/crypto';
 import { toBase64 } from '@atproto/lex-data';
-import type { SpaceRefString } from '@atproto/syntax';
+import { createSpaceSigHeaders, parseSpaceToken } from '@atproto/space';
+import { SpaceRef, type SpaceRefString } from '@atproto/syntax';
 import { setAccountState } from '../src/db/dal';
 import { generateTid } from '../src/lib/commit';
 import { isSpaceCredentialRevoked } from '../src/lib/space/revocation';
+import { mintSpaceCredential } from '../src/lib/space/tokens';
 import { spaceHostAudience } from '../src/lib/space/uri';
+import { GET as listWritersGet } from '../src/pages/xrpc/com.atproto.space.listWriters';
 import { POST as notifyCredentialsRevokedPost } from '../src/pages/xrpc/com.atproto.space.notifyCredentialsRevoked';
 import { POST as notifyRepoUpdatePost } from '../src/pages/xrpc/com.atproto.space.notifyRepoUpdate';
+import { dispatchRepoUpdateNotification } from '../src/services/space/notifications/delivery';
+import { nextSpaceTid } from '../src/services/space/writers/tid';
 import {
   AUTHORITY_DID,
+  AUTHORITY_KEY_HEX,
   LOCAL_SPACE_URI,
   REMOTE_AUTHORITY_DID,
   REMOTE_SPACE_URI,
@@ -215,40 +222,32 @@ describe('space notification XRPC endpoints', () => {
 
     await withStubbedGlobalFetch(countingFetch, async () => {
       // Forged bearer tokens from a saturated IP must hit 429 BEFORE any DID fetch.
-      const forgedRepoUpdate = await notifyRepoUpdatePost({
+      const buildForgedContext = (nsid: string) => ({
         locals: { env: environment, cfContext: undefined },
-        request: new Request(
-          'https://pds.myhost.org/xrpc/com.atproto.space.notifyRepoUpdate',
-          {
-            method: 'POST',
-            headers: {
-              'cf-connecting-ip': saturatedIp,
-              authorization: 'Bearer forged.jwt.token',
-              'content-type': 'application/json',
-            },
-            body: '{}',
+        request: new Request(`https://pds.myhost.org/xrpc/${nsid}`, {
+          method: 'POST',
+          headers: {
+            'cf-connecting-ip': saturatedIp,
+            authorization: 'Bearer forged.jwt.token',
+            'content-type': 'application/json',
           },
-        ),
-      } as unknown as Parameters<typeof notifyRepoUpdatePost>[0]);
+          body: '{}',
+        }),
+      });
+      const forgedRepoUpdate = await notifyRepoUpdatePost(
+        buildForgedContext('com.atproto.space.notifyRepoUpdate') as unknown as Parameters<
+          typeof notifyRepoUpdatePost
+        >[0],
+      );
       expect(forgedRepoUpdate.status).toBe(429);
       expect(forgedRepoUpdate.headers.get('cache-control')).toBe('private, no-store');
       expect(forgedRepoUpdate.headers.get('vary')).toBe('Authorization');
 
-      const forgedRevoke = await notifyCredentialsRevokedPost({
-        locals: { env: environment, cfContext: undefined },
-        request: new Request(
-          'https://pds.myhost.org/xrpc/com.atproto.space.notifyCredentialsRevoked',
-          {
-            method: 'POST',
-            headers: {
-              'cf-connecting-ip': saturatedIp,
-              authorization: 'Bearer forged.jwt.token',
-              'content-type': 'application/json',
-            },
-            body: '{}',
-          },
-        ),
-      } as unknown as Parameters<typeof notifyCredentialsRevokedPost>[0]);
+      const forgedRevoke = await notifyCredentialsRevokedPost(
+        buildForgedContext('com.atproto.space.notifyCredentialsRevoked') as unknown as Parameters<
+          typeof notifyCredentialsRevokedPost
+        >[0],
+      );
       expect(forgedRevoke.status).toBe(429);
       expect(forgedRevoke.headers.get('cache-control')).toBe('private, no-store');
       expect(forgedRevoke.headers.get('vary')).toBe('Authorization');
@@ -322,5 +321,179 @@ describe('space notification XRPC endpoints', () => {
       expect(response.headers.get('vary')).toBe('Authorization');
       expect(seenCheckAccessSignalAborted).toBe(true);
     });
+  });
+
+  it('persists credential revocations for active authority spaces without space_repo and rejects listWriters, while skipping deleted spaces', async () => {
+    const environment = await createNotificationTestEnv();
+    await seedActiveMemberspace(environment, LOCAL_SPACE_URI);
+    const spaceReference = SpaceRef.parse(LOCAL_SPACE_URI);
+
+    const repoCount = await environment.ALTERAN_DB.prepare(
+      'SELECT COUNT(*) AS count FROM space_repo WHERE space = ?',
+    )
+      .bind(LOCAL_SPACE_URI)
+      .first<{ readonly count: number }>();
+    expect(repoCount?.count).toBe(0);
+
+    const credentialKeypair = await P256Keypair.create();
+    const credential = await mintSpaceCredential(environment, {
+      spaceRef: spaceReference,
+      credentialKey: credentialKeypair.did(),
+    });
+    const credentialJti = parseSpaceToken('credential', credential).payload.jti;
+    const authorityDocument = await makeMockDidDocument(AUTHORITY_DID, AUTHORITY_KEY_HEX);
+    const mockFetch = createRoutedPublicFetch((url) => {
+      if (url.pathname === `/${AUTHORITY_DID}`) {
+        return jsonResponse(authorityDocument);
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    await withStubbedGlobalFetch(mockFetch, async () => {
+      const invokeAuthorityRevoke = async (credentials: readonly string[]) => {
+        const token = await signServiceAuthToken({
+          keyHex: AUTHORITY_KEY_HEX,
+          iss: AUTHORITY_DID,
+          aud: AUTHORITY_DID,
+          lxm: 'com.atproto.space.notifyCredentialsRevoked',
+        });
+        return notifyCredentialsRevokedPost({
+          locals: { env: environment, cfContext: undefined },
+          request: new Request(
+            'https://pds.myhost.org/xrpc/com.atproto.space.notifyCredentialsRevoked',
+            {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${token}`,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({ space: LOCAL_SPACE_URI, credentials }),
+            },
+          ),
+        } as unknown as Parameters<typeof notifyCredentialsRevokedPost>[0]);
+      };
+
+      const revokeResponse = await invokeAuthorityRevoke([credentialJti]);
+      expect(revokeResponse.status).toBe(200);
+      expect(
+        await isSpaceCredentialRevoked(environment, LOCAL_SPACE_URI, credentialJti),
+      ).toBe(true);
+
+      const { headers: signatureHeaders } = await createSpaceSigHeaders({
+        authorization: `Atproto-Space-Credential ${credential}`,
+        audience: AUTHORITY_DID,
+        keypair: credentialKeypair,
+      });
+      const listWritersUrl = `https://pds.myhost.org/xrpc/com.atproto.space.listWriters?space=${encodeURIComponent(LOCAL_SPACE_URI)}`;
+      const listResponse = await listWritersGet({
+        request: new Request(listWritersUrl, { method: 'GET', headers: signatureHeaders }),
+        url: new URL(listWritersUrl),
+        locals: { env: environment, cfContext: undefined },
+      } as unknown as Parameters<typeof listWritersGet>[0]);
+      expect(listResponse.status).toBe(401);
+      expect((await listResponse.json()).error).toBe('CredentialRevoked');
+
+      // Deleted authority space with no space_repo returns silent 200 without D1 writes.
+      await environment.ALTERAN_DB.prepare(
+        'UPDATE space SET deleted_at = ? WHERE uri = ?',
+      )
+        .bind(new Date().toISOString(), LOCAL_SPACE_URI)
+        .run();
+      const deletedResponse = await invokeAuthorityRevoke(['jti-deleted-authority']);
+      expect(deletedResponse.status).toBe(200);
+      expect(
+        await isSpaceCredentialRevoked(
+          environment,
+          LOCAL_SPACE_URI,
+          'jti-deleted-authority',
+        ),
+      ).toBe(false);
+    });
+  });
+
+  it('prevents stale local repo-update retry resurrection when space_writer already holds a newer revision', async () => {
+    const environment = await createNotificationTestEnv();
+    const managedSpaceUri =
+      `at:space/${AUTHORITY_DID}/com.example.forum/local-retry-race` as SpaceRefString;
+    const managedSpaceReference = SpaceRef.parse(managedSpaceUri);
+    await environment.ALTERAN_DB.batch([
+      environment.ALTERAN_DB.prepare(
+        'INSERT INTO space (uri, type, space_rev, created_at, deleted_at) VALUES (?, ?, NULL, ?, NULL)',
+      ).bind(managedSpaceUri, 'com.example.forum', new Date().toISOString()),
+      environment.ALTERAN_DB.prepare(
+        'INSERT INTO space_policy (uri, policy_json) VALUES (?, ?)',
+      ).bind(
+        managedSpaceUri,
+        JSON.stringify({
+          $type: 'com.atproto.managedspace.policy',
+          managingApp: 'did:plc:ragtjsm2j2vknwkz3zp4oxrd#app',
+          publishPolicy: false,
+        }),
+      ),
+    ]);
+
+    let checkAccessStatus = 200;
+    const mockFetch = createRoutedPublicFetch((url) => {
+      if (url.pathname === '/did:plc:ragtjsm2j2vknwkz3zp4oxrd') {
+        return jsonResponse({
+          id: 'did:plc:ragtjsm2j2vknwkz3zp4oxrd',
+          service: [
+            {
+              id: '#app',
+              type: 'AtprotoForum',
+              serviceEndpoint: 'https://manager.public-host.org',
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/xrpc/com.atproto.managedspace.checkAccess') {
+        return checkAccessStatus === 200
+          ? jsonResponse({ read: true, write: true })
+          : new Response(null, { status: checkAccessStatus });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const rev1 = nextSpaceTid();
+    const rev2 = nextSpaceTid(rev1);
+    const rev3 = nextSpaceTid(rev2);
+    const emptyHash = new Uint8Array(2048);
+
+    // Newer rev2 succeeds and records in space_writer.
+    await dispatchRepoUpdateNotification(environment, undefined, {
+      spaceReference: managedSpaceReference,
+      writerDid: WRITER_DID,
+      commit: { rev: rev2, setHash: emptyHash, data: makeDigest(2) },
+      fetchImplementation: mockFetch,
+    });
+
+    // Slower stale rev1 hits retryable 500 UpstreamFailure: must NOT insert into retry queue.
+    checkAccessStatus = 500;
+    await dispatchRepoUpdateNotification(environment, undefined, {
+      spaceReference: managedSpaceReference,
+      writerDid: WRITER_DID,
+      commit: { rev: rev1, setHash: emptyHash, data: makeDigest(1) },
+      fetchImplementation: mockFetch,
+    });
+    const afterStale = await environment.ALTERAN_DB.prepare(
+      'SELECT repo_rev AS repoRev FROM space_notification_retry WHERE repo = ? AND space = ?',
+    )
+      .bind(WRITER_DID, managedSpaceUri)
+      .first<{ readonly repoRev: string }>();
+    expect(afterStale).toBeNull();
+
+    // Genuinely newer rev3 hitting retryable 500 IS queued for retry.
+    await dispatchRepoUpdateNotification(environment, undefined, {
+      spaceReference: managedSpaceReference,
+      writerDid: WRITER_DID,
+      commit: { rev: rev3, setHash: emptyHash, data: makeDigest(3) },
+      fetchImplementation: mockFetch,
+    });
+    const afterNewer = await environment.ALTERAN_DB.prepare(
+      'SELECT repo_rev AS repoRev FROM space_notification_retry WHERE repo = ? AND space = ?',
+    )
+      .bind(WRITER_DID, managedSpaceUri)
+      .first<{ readonly repoRev: string }>();
+    expect(afterNewer?.repoRev).toBe(rev3);
   });
 });

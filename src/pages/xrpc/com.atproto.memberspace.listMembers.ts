@@ -19,7 +19,7 @@ export async function GET({ locals, request, url }: APIContext): Promise<Respons
 
   try {
     const principal = await authenticateSpaceWriteOrManage(request, env, {
-      checkTakedown: false,
+      checkTakedown: true,
       checkDeactivated: false,
     });
     const spaceReference = parseSpaceRef(url.searchParams.get('space'));

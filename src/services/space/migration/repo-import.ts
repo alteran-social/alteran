@@ -26,8 +26,10 @@ import {
   assertSpacePermission,
 } from '../../../lib/space/http-auth';
 import { buildSpaceRecordUri, parseSpaceRef } from '../../../lib/space/uri';
-import { prepareAuthorityRepublishWrites } from '../policies/publish';
-import { canonicalBlobKeyFromCid } from '../records/blob-access';
+import {
+  type CrossSpaceBlobPolicy,
+  canonicalBlobKeyFromCid,
+} from '../records/blob-access';
 import { isPublishedCollection } from '../records/validation';
 import {
   type StagedImportState,
@@ -35,7 +37,6 @@ import {
   transitionStagedImport,
 } from './import-fsm';
 import {
-  type PreparedAuthorityImportRecord,
   type StagedImportBlobRow,
   type StagedImportRecordRow,
   cleanupImportStaging,
@@ -183,34 +184,6 @@ async function disposeArchiveSafely(
   } catch {
     // Ignore archive disposal failures while propagating primary errors.
   }
-}
-
-async function loadAuthorityPublishedImportRecords(
-  environment: Env,
-  spaceReference: SpaceRef,
-): Promise<readonly PreparedAuthorityImportRecord[]> {
-  const republishWrites = await prepareAuthorityRepublishWrites(
-    environment,
-    spaceReference,
-  );
-  const preparedRecords: PreparedAuthorityImportRecord[] = [];
-  for (const write of republishWrites) {
-    if (write.action === 'delete') {
-      continue;
-    }
-    preparedRecords.push({
-      cid: write.cid,
-      row: {
-        uri: write.uri,
-        space: write.space,
-        collection: write.collection,
-        rkey: write.rkey,
-        cid: write.cid.toString(),
-        valueBase64: write.encodedBase64,
-      },
-    });
-  }
-  return preparedRecords;
 }
 
 export async function importSpaceRepoFromRequest(
@@ -405,9 +378,11 @@ export async function importSpaceRepoFromRequest(
       pendingRecords.length = 0;
     }
 
+    let stagedBlobCount = 0;
+    let crossSpacePolicy: CrossSpaceBlobPolicy = { tag: 'unrestricted' };
     if (pendingBlobs.length > 0) {
       stagedAnyRows = true;
-      await verifyAndStageImportBlobs(environment, {
+      const stagedBlobsResult = await verifyAndStageImportBlobs(environment, {
         importId,
         did: principal.did,
         targetSpace: spaceUri,
@@ -416,6 +391,8 @@ export async function importSpaceRepoFromRequest(
         createdAtMs,
         signal: request.signal,
       });
+      stagedBlobCount = stagedBlobsResult.stagedBlobCount;
+      crossSpacePolicy = stagedBlobsResult.crossSpacePolicy;
     }
 
     const importedSetHash = importedCommit.setHash.state();
@@ -431,10 +408,10 @@ export async function importSpaceRepoFromRequest(
       did: principal.did,
       spaceReference,
       baseSetHash: importedSetHash,
+      expectedRecordStagingCount: importedRecordCount,
+      expectedBlobStagingCount: stagedBlobCount,
+      crossSpacePolicy,
       createdAtMs,
-      prepareAuthorityPublishedRecords: isAuthoritySpace
-        ? () => loadAuthorityPublishedImportRecords(environment, spaceReference)
-        : undefined,
       onStagedRows: () => {
         stagedAnyRows = true;
       },

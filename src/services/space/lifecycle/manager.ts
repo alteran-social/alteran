@@ -17,6 +17,7 @@ import {
   dispatchSpaceDeletedNotices,
 } from '../notifications/delivery';
 import { buildSpaceDeletedOutboxStatements } from '../notifications/outbox';
+import { SYNCER_NOTICE_OUTBOX_INITIAL_DELAY_MS } from '../notifications/retry-fsm';
 import {
   type SpacePolicy,
   areMembersPublished,
@@ -27,16 +28,17 @@ import {
 import {
   MEMBER_RECORD_COLLECTION,
   POLICY_RECORD_COLLECTION,
-  prepareAuthorityPolicyRecordWrites,
+  POLICY_RECORD_KEY,
 } from '../policies/publish';
-import { type SpaceCommitResult, applySpaceWrites } from '../records/store';
+import type { SpaceCommitResult } from '../records/store';
+import { prepareSpaceCreate } from '../records/validation';
 import { d1ChangedRows, runWithCasRetries } from '../writers/cas';
 import { nextSpaceTid } from '../writers/tid';
 import {
   spaceLifecycleStateFromRow,
   transitionSpaceLifecycle,
 } from './fsm';
-import { buildUpdateSpaceBatch } from './update-batch';
+import { buildCreateSpaceBatch, buildUpdateSpaceBatch } from './update-batch';
 import {
   type SnapshotMemberRow,
   type SnapshotPublishedRecordRow,
@@ -109,15 +111,25 @@ export async function createHostedSpace(
   const skey = (input.skey ?? nextSpaceTid()) as RecordKeyString;
   const spaceReference = new SpaceRef(input.authorityDid, input.spaceType, skey);
   const spaceUri = spaceReference.toString();
+  const initialPolicyWrite = isPolicyPublished(normalizedPolicy)
+    ? await prepareSpaceCreate({
+        did: spaceReference.spaceDid,
+        space: spaceReference,
+        collection: POLICY_RECORD_COLLECTION,
+        rkey: POLICY_RECORD_KEY,
+        record: {
+          $type: POLICY_RECORD_COLLECTION,
+          policy: normalizedPolicy,
+        },
+        validate: false,
+      })
+    : null;
 
-  await runWithCasRetries<void>(async () => {
-    const readResults = await environment.ALTERAN_DB.batch([
-      environment.ALTERAN_DB.prepare(
-        'SELECT deleted_at FROM space WHERE uri = ? LIMIT 1',
-      ).bind(spaceUri),
-      environment.ALTERAN_DB.prepare(
-        'SELECT policy_json FROM space_policy WHERE uri = ? LIMIT 1',
-      ).bind(spaceUri),
+  const commit = await runWithCasRetries<SpaceCommitResult | null>(async () => {
+    const database = environment.ALTERAN_DB;
+    const readResults = await database.batch([
+      database.prepare('SELECT deleted_at FROM space WHERE uri = ? LIMIT 1').bind(spaceUri),
+      database.prepare('SELECT policy_json FROM space_policy WHERE uri = ? LIMIT 1').bind(spaceUri),
     ]);
 
     const spaceRow = (readResults[0]?.results?.[0] ?? null) as SpaceRowLookup | null;
@@ -130,84 +142,36 @@ export async function createHostedSpace(
       tag: 'create',
       policy: normalizedPolicy,
     });
-    const nowIso = new Date().toISOString();
+    const recreatedFromDeleted =
+      transition.effect.tag === 'created' && transition.effect.recreatedFromDeleted;
 
-    if (transition.effect.tag === 'created' && transition.effect.recreatedFromDeleted) {
-      const expectedDeletedAt = state.tag === 'deleted' ? state.deletedAt : null;
-      const writeResults = await environment.ALTERAN_DB.batch([
-        environment.ALTERAN_DB.prepare(
-          `UPDATE space
-           SET type = ?, space_rev = NULL, created_at = ?, deleted_at = NULL
-           WHERE uri = ? AND deleted_at = ?`,
-        ).bind(input.spaceType, nowIso, spaceUri, expectedDeletedAt),
-        environment.ALTERAN_DB.prepare(
-          `INSERT INTO space_policy (uri, policy_json)
-           SELECT ?, ?
-           WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
-             AND NOT EXISTS (SELECT 1 FROM space_policy WHERE uri = ?)`,
-        ).bind(spaceUri, policyJson, spaceUri, spaceUri),
-        environment.ALTERAN_DB.prepare(
-          `INSERT OR IGNORE INTO space_repo (space, set_hash, rev, emptied_at)
-           SELECT ?, NULL, NULL, NULL
-           WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)`,
-        ).bind(spaceUri, spaceUri),
-      ]);
+    const built = buildCreateSpaceBatch(environment, {
+      spaceReference,
+      policyJson,
+      recreatedFromDeleted,
+      expectedDeletedAt: state.tag === 'deleted' ? state.deletedAt : null,
+      initialPolicyWrite,
+      nowMs: Date.now(),
+    });
+    const writeResults = await database.batch([...built.statements]);
+    const committed = recreatedFromDeleted
+      ? d1ChangedRows(writeResults[0]) === 1 &&
+        d1ChangedRows(writeResults[built.policyStatementIndex]) === 1
+      : d1ChangedRows(writeResults[built.policyStatementIndex]) === 1;
 
-      if (d1ChangedRows(writeResults[0]) === 1 && d1ChangedRows(writeResults[1]) === 1) {
-        return { tag: 'committed', value: undefined };
-      }
+    if (!committed) {
       return { tag: 'conflict' };
     }
-
-    const writeResults = await environment.ALTERAN_DB.batch([
-      environment.ALTERAN_DB.prepare(
-        `INSERT OR IGNORE INTO space (uri, type, space_rev, created_at, deleted_at)
-         VALUES (?, ?, NULL, ?, NULL)`,
-      ).bind(spaceUri, input.spaceType, nowIso),
-      environment.ALTERAN_DB.prepare(
-        `INSERT INTO space_policy (uri, policy_json)
-         SELECT ?, ?
-         WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
-           AND NOT EXISTS (SELECT 1 FROM space_policy WHERE uri = ?)`,
-      ).bind(spaceUri, policyJson, spaceUri, spaceUri),
-      environment.ALTERAN_DB.prepare(
-        `INSERT OR IGNORE INTO space_repo (space, set_hash, rev, emptied_at)
-         SELECT ?, NULL, NULL, NULL
-         WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)`,
-      ).bind(spaceUri, spaceUri),
-    ]);
-
-    if (d1ChangedRows(writeResults[1]) === 1) {
-      return { tag: 'committed', value: undefined };
-    }
-    return { tag: 'conflict' };
+    return { tag: 'committed', value: built.commit };
   });
 
-  let commit: SpaceCommitResult | null = null;
-  if (isPolicyPublished(normalizedPolicy)) {
-    const writes = await prepareAuthorityPolicyRecordWrites(
-      environment,
+  if (commit !== null) {
+    await dispatchRepoUpdateNotification(environment, input.executionContext, {
       spaceReference,
-      normalizedPolicy,
-    );
-    commit = await applySpaceWrites(
-      environment,
-      input.authorityDid,
-      spaceReference,
-      writes,
-      {
-        allowPublishedCollections: true,
-        includeRemoteNotifyOutbox: false,
-      },
-    );
-    if (commit !== null) {
-      await dispatchRepoUpdateNotification(environment, input.executionContext, {
-        spaceReference,
-        writerDid: input.authorityDid,
-        commit,
-        fetchImplementation: input.fetchImplementation,
-      });
-    }
+      writerDid: input.authorityDid,
+      commit,
+      fetchImplementation: input.fetchImplementation,
+    });
   }
 
   return { space: spaceUri, commit };
@@ -411,10 +375,11 @@ export async function deleteHostedSpace(
     return { deleted: false, notifiedCount: 0 };
   }
 
+  const expectedRetryAtMs = Math.floor(nowMs) + SYNCER_NOTICE_OUTBOX_INITIAL_DELAY_MS;
   const outboxRecipientsResult = await environment.ALTERAN_DB.prepare(
-    'SELECT endpoint, token FROM space_syncer_notification_retry WHERE space = ?',
+    'SELECT endpoint, token FROM space_syncer_notification_retry WHERE space = ? AND retry_at = ?',
   )
-    .bind(spaceUri)
+    .bind(spaceUri, expectedRetryAtMs)
     .all<SyncerRegistrationRow>();
   const recipients = outboxRecipientsResult.results ?? [];
 
@@ -424,7 +389,10 @@ export async function deleteHostedSpace(
       input.executionContext,
       input.spaceReference,
       recipients,
-      { fetchImplementation: input.fetchImplementation },
+      {
+        retryAtMs: expectedRetryAtMs,
+        fetchImplementation: input.fetchImplementation,
+      },
     );
   }
 

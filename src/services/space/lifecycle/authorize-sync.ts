@@ -26,7 +26,6 @@ import {
   authorizeSpaceAccountAndApp,
   getActiveSpacePolicy,
 } from '../policies/policy';
-import { getSpaceCurrentRev } from '../writers/writer-set';
 import { isPlainJsonObject } from './http-helpers';
 
 const MAX_NOTIFY_TOKEN_LENGTH = 512;
@@ -207,9 +206,23 @@ export async function authorizeSpaceSync(
     });
   }
 
-  // Precedence step 9: read spaceRev AFTER registering so every subsequent
-  // update is guaranteed to reach the registered endpoint.
-  const spaceRev = await getSpaceCurrentRev(environment, spaceReference);
+  // Precedence step 9: read deleted_at and spaceRev AFTER registering so every
+  // subsequent update reaches the registered endpoint and a concurrent
+  // deleteHostedSpace during Steps 6-8 (with or without notify) never returns
+  // a minted credential.
+  const latestSpace = await environment.ALTERAN_DB.prepare(
+    'SELECT deleted_at AS deletedAt, space_rev AS spaceRev FROM space WHERE uri = ? LIMIT 1',
+  )
+    .bind(spaceUri)
+    .first<{
+      readonly deletedAt: string | null;
+      readonly spaceRev: string | null;
+    }>();
+  if (latestSpace === null || latestSpace.deletedAt !== null) {
+    throw new SpaceDeleted('Space has been deleted');
+  }
+
+  const spaceRev = latestSpace.spaceRev ?? undefined;
   return {
     credential,
     ...(spaceRev !== undefined ? { spaceRev } : {}),

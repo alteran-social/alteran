@@ -73,17 +73,19 @@ async function deliverLapsedRegistrationExpiryNotice(
     });
   } catch (error) {
     if (!isRetryableNotificationError(error)) {
-      await clearSyncerNoticeRetry(environment, recipient, {
+      const cleared = await clearSyncerNoticeRetry(environment, recipient, {
         retryAtMs,
         noticeJson,
         attempts: 0,
       });
-      await removeLapsedSyncerNotifyRegistration(
-        environment,
-        recipient.space,
-        recipient,
-        new Date().toISOString(),
-      );
+      if (cleared) {
+        await removeLapsedSyncerNotifyRegistration(
+          environment,
+          recipient.space,
+          recipient,
+          new Date().toISOString(),
+        );
+      }
       logger.warn('space_syncer_expiry_notice_abandoned', {
         space: recipient.space,
         endpoint: recipient.endpoint,
@@ -282,6 +284,7 @@ export function dispatchSpaceDeletedNotices(
     readonly token: string;
   }[],
   options?: {
+    readonly retryAtMs?: number;
     readonly fetchImplementation?: typeof fetch;
   },
 ): void {
@@ -292,6 +295,16 @@ export function dispatchSpaceDeletedNotices(
   const spaceUri = spaceReference.toString();
   const notice = buildSpaceDeletedNotice();
   const noticeJson = JSON.stringify(notice);
+  const clearMatch = {
+    noticeJson,
+    attempts: 0,
+    ...(options?.retryAtMs !== undefined ? { retryAtMs: options.retryAtMs } : {}),
+  } as const;
+  const rescheduleGuard = {
+    expectedNoticeJson: noticeJson,
+    expectedAttempts: 0,
+    ...(options?.retryAtMs !== undefined ? { expectedRetryAtMs: options.retryAtMs } : {}),
+  } as const;
 
   const task = async (): Promise<void> => {
     if (!(await isAuthorityAccountActive(environment, spaceReference.spaceDid))) {
@@ -312,16 +325,10 @@ export function dispatchSpaceDeletedNotices(
             timeoutMs: SYNCER_NOTICE_TIMEOUT_MS,
             fetchImplementation: options?.fetchImplementation,
           });
-          await clearSyncerNoticeRetry(environment, recipient, {
-            noticeJson,
-            attempts: 0,
-          });
+          await clearSyncerNoticeRetry(environment, recipient, clearMatch);
         } catch (error) {
           if (!isRetryableNotificationError(error)) {
-            await clearSyncerNoticeRetry(environment, recipient, {
-              noticeJson,
-              attempts: 0,
-            });
+            await clearSyncerNoticeRetry(environment, recipient, clearMatch);
             logger.warn('space_deleted_notice_not_retried', {
               space: spaceUri,
               endpoint: registration.endpoint,
@@ -345,8 +352,7 @@ export function dispatchSpaceDeletedNotices(
             // re-insert if cron already delivered and deleted it during a slow
             // immediate attempt.
             await rescheduleSyncerNoticeRetry(environment, recipient, {
-              expectedNoticeJson: noticeJson,
-              expectedAttempts: 0,
+              ...rescheduleGuard,
               nextAttempts: nextState.attempts,
               nextRetryAtMs: nextState.retryAtMs,
             });

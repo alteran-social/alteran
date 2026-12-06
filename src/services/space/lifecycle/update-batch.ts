@@ -125,6 +125,27 @@ function computeRepoCommitPlan(
   };
 }
 
+export function buildMemberSnapshotGuard(
+  spaceUri: SpaceRefString,
+  memberSnapshotDigest: string,
+): {
+  readonly clause: string;
+  readonly parameters: readonly [SpaceRefString, string];
+} {
+  return {
+    clause: `COALESCE((
+         SELECT group_concat(entry, ',')
+         FROM (
+           SELECT did || ':' || read || ':' || write AS entry
+           FROM memberspace_member
+           WHERE space = ?
+           ORDER BY did ASC
+         )
+       ), '') = ?`,
+    parameters: [spaceUri, memberSnapshotDigest],
+  };
+}
+
 export function buildUpdateSpaceBatch(
   environment: Env,
   input: BuildUpdateSpaceBatchInput,
@@ -133,98 +154,58 @@ export function buildUpdateSpaceBatch(
   const spaceUri: SpaceRefString = input.spaceReference.toString();
   const nowIso = new Date(input.nowMs).toISOString();
 
-  const memberSnapshotClause = input.guardMemberSnapshot
-    ? ` AND COALESCE((
-         SELECT group_concat(entry, ',')
-         FROM (
-           SELECT did || ':' || read || ':' || write AS entry
-           FROM memberspace_member
-           WHERE space = ?
-           ORDER BY did ASC
-         )
-       ), '') = ?`
+  const memberSnapshotGuard = input.guardMemberSnapshot
+    ? buildMemberSnapshotGuard(spaceUri, input.memberSnapshotDigest)
+    : null;
+  const memberSnapshotClause = memberSnapshotGuard
+    ? ` AND ${memberSnapshotGuard.clause}`
     : '';
-  const memberSnapshotParameters = input.guardMemberSnapshot
-    ? [spaceUri, input.memberSnapshotDigest]
+  const memberSnapshotParameters = memberSnapshotGuard
+    ? memberSnapshotGuard.parameters
     : [];
 
   if (input.publishedWrites.length === 0) {
-    const statements: D1PreparedStatement[] = [];
-    if (input.spaceRepoExists) {
+    const repoGuardClause = input.spaceRepoExists
+      ? 'EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev IS ?)'
+      : 'NOT EXISTS (SELECT 1 FROM space_repo WHERE space = ?)';
+    const repoGuardParameters = input.spaceRepoExists
+      ? [spaceUri, input.expectedRepoRev]
+      : [spaceUri];
+
+    const statements: D1PreparedStatement[] = [
+      database
+        .prepare(
+          `UPDATE space_policy
+           SET policy_json = ?
+           WHERE uri = ?
+             AND policy_json = ?
+             AND EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
+             AND ${repoGuardClause}${memberSnapshotClause}`,
+        )
+        .bind(
+          input.nextPolicyJson,
+          spaceUri,
+          input.expectedPolicyJson,
+          spaceUri,
+          ...repoGuardParameters,
+          ...memberSnapshotParameters,
+        ),
+    ];
+
+    if (input.discardMembers) {
       statements.push(
         database
           .prepare(
-            `UPDATE space_policy
-             SET policy_json = ?
-             WHERE uri = ?
-               AND policy_json = ?
+            `DELETE FROM memberspace_member
+             WHERE space = ?
                AND EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
-               AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev IS ?)${memberSnapshotClause}`,
+               AND EXISTS (SELECT 1 FROM space_policy WHERE uri = ? AND policy_json = ?)
+               AND ${repoGuardClause}`,
           )
-          .bind(
-            input.nextPolicyJson,
-            spaceUri,
-            input.expectedPolicyJson,
-            spaceUri,
-            spaceUri,
-            input.expectedRepoRev,
-            ...memberSnapshotParameters,
-          ),
+          .bind(spaceUri, spaceUri, spaceUri, input.nextPolicyJson, ...repoGuardParameters),
       );
-      if (input.discardMembers) {
-        statements.push(
-          database
-            .prepare(
-              `DELETE FROM memberspace_member
-               WHERE space = ?
-                 AND EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
-                 AND EXISTS (SELECT 1 FROM space_policy WHERE uri = ? AND policy_json = ?)
-                 AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev IS ?)`,
-            )
-            .bind(
-              spaceUri,
-              spaceUri,
-              spaceUri,
-              input.nextPolicyJson,
-              spaceUri,
-              input.expectedRepoRev,
-            ),
-        );
-      }
-    } else {
-      statements.push(
-        database
-          .prepare(
-            `UPDATE space_policy
-             SET policy_json = ?
-             WHERE uri = ?
-               AND policy_json = ?
-               AND EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
-               AND NOT EXISTS (SELECT 1 FROM space_repo WHERE space = ?)${memberSnapshotClause}`,
-          )
-          .bind(
-            input.nextPolicyJson,
-            spaceUri,
-            input.expectedPolicyJson,
-            spaceUri,
-            spaceUri,
-            ...memberSnapshotParameters,
-          ),
-      );
-      if (input.discardMembers) {
-        statements.push(
-          database
-            .prepare(
-              `DELETE FROM memberspace_member
-               WHERE space = ?
-                 AND EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
-                 AND EXISTS (SELECT 1 FROM space_policy WHERE uri = ? AND policy_json = ?)
-                 AND NOT EXISTS (SELECT 1 FROM space_repo WHERE space = ?)`,
-            )
-            .bind(spaceUri, spaceUri, spaceUri, input.nextPolicyJson, spaceUri),
-        );
-      }
     }
+
     return { statements, primaryGuardIndex: 0, commit: null };
   }
 
@@ -243,9 +224,16 @@ export function buildUpdateSpaceBatch(
         .prepare(
           `INSERT OR IGNORE INTO space_repo (space, set_hash, rev, emptied_at)
            SELECT ?, NULL, NULL, NULL
-           WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)`,
+           WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
+             AND EXISTS (SELECT 1 FROM space_policy WHERE uri = ? AND policy_json = ?)${memberSnapshotClause}`,
         )
-        .bind(spaceUri, spaceUri),
+        .bind(
+          spaceUri,
+          spaceUri,
+          spaceUri,
+          input.expectedPolicyJson,
+          ...memberSnapshotParameters,
+        ),
     );
   }
 
@@ -381,9 +369,124 @@ export function buildUpdateSpaceBatch(
     );
   }
 
-  return {
-    statements,
-    primaryGuardIndex,
-    commit: repoPlan.commit,
-  };
+  return { statements, primaryGuardIndex, commit: repoPlan.commit };
+}
+
+export type BuildCreateSpaceBatchInput = {
+  readonly spaceReference: SpaceRef;
+  readonly policyJson: string;
+  readonly recreatedFromDeleted: boolean;
+  readonly expectedDeletedAt: string | null;
+  readonly initialPolicyWrite: Exclude<PreparedSpaceWrite, { readonly action: 'delete' }> | null;
+  readonly nowMs: number;
+};
+
+export type BuiltCreateSpaceBatch = {
+  readonly statements: readonly D1PreparedStatement[];
+  readonly policyStatementIndex: number;
+  readonly commit: SpaceCommitResult | null;
+};
+
+export function buildCreateSpaceBatch(
+  environment: Env,
+  input: BuildCreateSpaceBatchInput,
+): BuiltCreateSpaceBatch {
+  const database = environment.ALTERAN_DB;
+  const spaceUri: SpaceRefString = input.spaceReference.toString();
+  const nowIso = new Date(input.nowMs).toISOString();
+  const repoPlan = input.initialPolicyWrite
+    ? computeRepoCommitPlan(null, null, new Map(), [input.initialPolicyWrite], input.nowMs)
+    : null;
+  const nextRev = repoPlan?.commit.rev ?? null;
+
+  // Gate every pre-policy statement on NOT EXISTS(space_policy) so a lost
+  // create/recreate race is a complete no-op across all tables, then seal the
+  // batch with the space_policy INSERT last.
+  const statements: D1PreparedStatement[] = [];
+  if (input.recreatedFromDeleted) {
+    statements.push(
+      database
+        .prepare(
+          `UPDATE space
+           SET type = ?, space_rev = NULL, created_at = ?, deleted_at = NULL
+           WHERE uri = ? AND deleted_at = ?`,
+        )
+        .bind(input.spaceReference.spaceType, nowIso, spaceUri, input.expectedDeletedAt),
+      database
+        .prepare(
+          `DELETE FROM space_syncer_notification_retry
+           WHERE space = ?
+             AND EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM space_policy WHERE uri = ?)`,
+        )
+        .bind(spaceUri, spaceUri, spaceUri),
+    );
+  } else {
+    statements.push(
+      database
+        .prepare(
+          `INSERT OR IGNORE INTO space (uri, type, space_rev, created_at, deleted_at)
+           VALUES (?, ?, NULL, ?, NULL)`,
+        )
+        .bind(spaceUri, input.spaceReference.spaceType, nowIso),
+    );
+  }
+
+  statements.push(
+    database
+      .prepare(
+        `INSERT OR IGNORE INTO space_repo (space, set_hash, rev, emptied_at)
+         SELECT ?, ?, ?, NULL
+         WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM space_policy WHERE uri = ?)`,
+      )
+      .bind(spaceUri, repoPlan?.setHashBase64 ?? null, nextRev, spaceUri, spaceUri),
+  );
+
+  if (input.initialPolicyWrite !== null && repoPlan !== null && nextRev !== null) {
+    const write = input.initialPolicyWrite;
+    const writeCid = write.cid.toString();
+    statements.push(
+      database
+        .prepare(
+          `INSERT INTO space_record (uri, space, collection, rkey, cid, value, repo_rev, indexed_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)
+             AND NOT EXISTS (SELECT 1 FROM space_policy WHERE uri = ?)`,
+        )
+        .bind(
+          write.uri, spaceUri, write.collection, write.rkey,
+          writeCid, write.encodedBase64, nextRev, nowIso,
+          spaceUri, nextRev, spaceUri,
+        ),
+      database
+        .prepare(
+          `INSERT INTO space_record_oplog (space, rev, operation_index, collection, rkey, cid, prev)
+           SELECT ?, ?, 0, ?, ?, ?, NULL
+           WHERE EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)
+             AND NOT EXISTS (SELECT 1 FROM space_policy WHERE uri = ?)`,
+        )
+        .bind(
+          spaceUri, nextRev, write.collection, write.rkey, writeCid,
+          spaceUri, nextRev, spaceUri,
+        ),
+    );
+  }
+
+  const policyStatementIndex = statements.length;
+  const repoSealClause =
+    nextRev !== null ? ' AND EXISTS (SELECT 1 FROM space_repo WHERE space = ? AND rev = ?)' : '';
+  const repoSealParameters = nextRev !== null ? [spaceUri, nextRev] : [];
+  statements.push(
+    database
+      .prepare(
+        `INSERT INTO space_policy (uri, policy_json)
+         SELECT ?, ?
+         WHERE EXISTS (SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM space_policy WHERE uri = ?)${repoSealClause}`,
+      )
+      .bind(spaceUri, input.policyJson, spaceUri, spaceUri, ...repoSealParameters),
+  );
+
+  return { statements, policyStatementIndex, commit: repoPlan?.commit ?? null };
 }

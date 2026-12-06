@@ -185,6 +185,7 @@ export async function putSyncerNotifyRegistration(
   // Atomically check space.deleted_at IS NULL, the per-space 50 ceiling, and
   // the per-origin 5 ceiling inside the upsert statement so concurrent calls
   // cannot exceed either limit or leave a zombie registration after deletion.
+  const upsertStatementIndex = statements.length;
   statements.push(
     environment.ALTERAN_DB.prepare(
       `INSERT INTO space_notify_registration (
@@ -232,8 +233,41 @@ export async function putSyncerNotifyRegistration(
     ),
   );
 
+  // Atomically drop stale #registrationExpired/#spaceDeleted retries for this
+  // recipient when the registration/renewal commits, gated on active space and
+  // the committed registration row so raced deletions keep #spaceDeleted intact.
+  statements.push(
+    environment.ALTERAN_DB.prepare(
+      `DELETE FROM space_syncer_notification_retry
+       WHERE space = ?
+         AND endpoint = ?
+         AND token = ?
+         AND EXISTS (
+           SELECT 1 FROM space WHERE uri = ? AND deleted_at IS NULL
+         )
+         AND EXISTS (
+           SELECT 1
+           FROM space_notify_registration
+           WHERE space = ?
+             AND endpoint = ?
+             AND token = ?
+             AND expires_at = ?
+             AND expiry_notified = 0
+         )`,
+    ).bind(
+      registration.space,
+      registration.endpoint,
+      registration.token,
+      registration.space,
+      registration.space,
+      registration.endpoint,
+      registration.token,
+      registration.expiresAt,
+    ),
+  );
+
   const batchResults = await environment.ALTERAN_DB.batch(statements);
-  const upsertResult = batchResults[batchResults.length - 1];
+  const upsertResult = batchResults[upsertStatementIndex];
   if (extractChangedRows(upsertResult) === 1) {
     return;
   }
@@ -373,7 +407,9 @@ export async function claimLapsedSyncerNotifyRegistrations(
   // Atomically persist #registrationExpired outbox rows BEFORE flipping
   // expiry_notified = 1 in a single D1 batch so a crash between claim and
   // outbox insert can never drop the single-shot expiry notice. ON CONFLICT
-  // DO NOTHING preserves any higher-priority #spaceDeleted notice in the slot.
+  // DO NOTHING preserves any higher-priority #spaceDeleted notice in the slot,
+  // and Statement 1 checks matching notice_json so a conflicted slot never
+  // flips expiry_notified = 1 and silently drops #registrationExpired.
   const [insertResult, updateResult] = await environment.ALTERAN_DB.batch([
     environment.ALTERAN_DB.prepare(
       `INSERT INTO space_syncer_notification_retry (
@@ -399,8 +435,16 @@ export async function claimLapsedSyncerNotifyRegistrations(
        WHERE space = ?
          AND expires_at <= ?
          AND expiry_notified = 0
+         AND EXISTS (
+           SELECT 1
+           FROM space_syncer_notification_retry AS retry
+           WHERE retry.space = space_notify_registration.space
+             AND retry.endpoint = space_notify_registration.endpoint
+             AND retry.token = space_notify_registration.token
+             AND retry.notice_json = ?
+         )
        RETURNING endpoint, token`,
-    ).bind(input.space, input.nowIso),
+    ).bind(input.space, input.nowIso, input.noticeJson),
   ]);
 
   const insertedRows = (insertResult?.results ?? []) as readonly {

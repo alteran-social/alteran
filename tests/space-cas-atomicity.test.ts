@@ -118,56 +118,33 @@ describe('space policy, member, and deletion CAS atomicity', () => {
 
     const publishedAfterEnable = await env.ALTERAN_DB.prepare(
       'SELECT rkey FROM space_record WHERE space = ? AND collection = ? ORDER BY rkey ASC',
-    )
-      .bind(space, MEMBER_RECORD_COLLECTION)
-      .all<{ readonly rkey: string }>();
-    expect(publishedAfterEnable.results?.map((row) => row.rkey)).toEqual(
-      [BOB_DID, CAROL_DID].sort(),
-    );
+    ).bind(space, MEMBER_RECORD_COLLECTION).all<{ readonly rkey: string }>();
+    const publishedRows = (publishedAfterEnable.results ?? []) as ReadonlyArray<{ readonly rkey: string }>;
+    expect(publishedRows.map((row) => row.rkey)).toEqual([BOB_DID, CAROL_DID].sort());
 
     // Race 2: Revert publishMembers: false, then race personalspace update
     // (initially writes.length === 0) against a concurrent publishMembers: true.
     await updateHostedSpace(env, {
       spaceReference: spaceRef,
-      policy: {
-        $type: MEMBER_SPACE_POLICY_TYPE,
-        publishPolicy: false,
-        publishMembers: false,
-      },
+      policy: { $type: MEMBER_SPACE_POLICY_TYPE, publishPolicy: false, publishMembers: false },
     });
     const racingEnv2 = {
       ...env,
-      ALTERAN_DB: interceptFirstBatch(
-        env.ALTERAN_DB,
-        (batchIndex) => batchIndex === 2,
-        async () => {
-          await updateHostedSpace(env, {
-            spaceReference: spaceRef,
-            policy: {
-              $type: MEMBER_SPACE_POLICY_TYPE,
-              publishPolicy: false,
-              publishMembers: true,
-            },
-          });
-        },
-      ),
+      ALTERAN_DB: interceptFirstBatch(env.ALTERAN_DB, (batchIndex) => batchIndex === 2, async () => {
+        await updateHostedSpace(env, {
+          spaceReference: spaceRef,
+          policy: { $type: MEMBER_SPACE_POLICY_TYPE, publishPolicy: false, publishMembers: true },
+        });
+      }),
     };
     await updateHostedSpace(racingEnv2, {
       spaceReference: spaceRef,
       policy: { $type: PERSONAL_SPACE_POLICY_TYPE },
     });
 
-    const orphanedRecords = await env.ALTERAN_DB.prepare(
-      'SELECT uri FROM space_record WHERE space = ?',
-    )
-      .bind(space)
-      .all();
+    const orphanedRecords = await env.ALTERAN_DB.prepare('SELECT uri FROM space_record WHERE space = ?').bind(space).all();
     expect(orphanedRecords.results).toEqual([]);
-    const leftoverMembers = await env.ALTERAN_DB.prepare(
-      'SELECT did FROM memberspace_member WHERE space = ?',
-    )
-      .bind(space)
-      .all();
+    const leftoverMembers = await env.ALTERAN_DB.prepare('SELECT did FROM memberspace_member WHERE space = ?').bind(space).all();
     expect(leftoverMembers.results).toEqual([]);
   });
 
@@ -177,10 +154,7 @@ describe('space policy, member, and deletion CAS atomicity', () => {
       authorityDid: AUTHORITY_DID,
       spaceType: SPACE_TYPE,
       skey: 'cas-member-rev',
-      policy: {
-        $type: MEMBER_SPACE_POLICY_TYPE,
-        publishMembers: false,
-      },
+      policy: { $type: MEMBER_SPACE_POLICY_TYPE, publishMembers: false },
     });
     const spaceRef = SpaceRef.parse(space);
     await putSpaceMembers(env, {
@@ -192,24 +166,17 @@ describe('space policy, member, and deletion CAS atomicity', () => {
     // Branch 4 batch executes; space_rev CAS must retry and remove Bob from space_writer.
     const racingEnv = {
       ...env,
-      ALTERAN_DB: interceptFirstBatch(
-        env.ALTERAN_DB,
-        (batchIndex) => batchIndex === 2,
-        async () => {
-          await recordSpaceWriter(env, spaceRef, BOB_DID, nextSpaceTid(), makeDigest(4));
-        },
-      ),
+      ALTERAN_DB: interceptFirstBatch(env.ALTERAN_DB, (batchIndex) => batchIndex === 2, async () => {
+        await recordSpaceWriter(env, spaceRef, BOB_DID, nextSpaceTid(), makeDigest(4));
+      }),
     };
     const revoked = await putSpaceMembers(racingEnv, {
       spaceReference: spaceRef,
       members: [{ did: BOB_DID, read: true, write: false }],
     });
     expect(revoked.removedWriters.map((entry) => entry.repo)).toEqual([BOB_DID]);
-    const bobWriter = await env.ALTERAN_DB.prepare(
-      'SELECT removed_at FROM space_writer WHERE space = ? AND did = ?',
-    )
-      .bind(space, BOB_DID)
-      .first<{ readonly removed_at: string | null }>();
+    const bobWriter = await env.ALTERAN_DB.prepare('SELECT removed_at FROM space_writer WHERE space = ? AND did = ?')
+      .bind(space, BOB_DID).first<{ readonly removed_at: string | null }>();
     expect(bobWriter?.removed_at).not.toBeNull();
 
     // Removing 3 active writers must schedule ONE waitUntil task and deliver sequentially.
@@ -248,9 +215,7 @@ describe('space policy, member, and deletion CAS atomicity', () => {
       if (url.pathname === '/xrpc/com.atproto.space.notifySpaceUpdate') {
         currentInFlight += 1;
         maxInFlight = Math.max(maxInFlight, currentInFlight);
-        const body = JSON.parse(String(init?.body ?? '{}')) as {
-          readonly update: { readonly repo: string };
-        };
+        const body = JSON.parse(String(init?.body ?? '{}')) as { readonly update: { readonly repo: string } };
         await new Promise((resolve) => setTimeout(resolve, 10));
         deliveredRepos.push(body.update.repo);
         currentInFlight -= 1;
@@ -285,41 +250,116 @@ describe('space policy, member, and deletion CAS atomicity', () => {
       members: [{ did: BOB_DID, read: true, write: true }],
     });
 
-    // Simulate a concurrent delete completing with a different deleted_at timestamp
-    // right before our deleteHostedSpace batch executes.
     const racingEnv = {
       ...env,
-      ALTERAN_DB: interceptFirstBatch(
-        env.ALTERAN_DB,
-        (batchIndex) => batchIndex === 2,
-        async () => {
-          await env.ALTERAN_DB.prepare(
-            'UPDATE space SET deleted_at = ? WHERE uri = ?',
-          )
-            .bind('2020-01-01T00:00:00.000Z', space)
-            .run();
-        },
-      ),
+      ALTERAN_DB: interceptFirstBatch(env.ALTERAN_DB, (batchIndex) => batchIndex === 2, async () => {
+        await env.ALTERAN_DB.prepare('UPDATE space SET deleted_at = ? WHERE uri = ?')
+          .bind('2020-01-01T00:00:00.000Z', space).run();
+      }),
     };
-    const deleteOutcome = await deleteHostedSpace(racingEnv, {
-      spaceReference: spaceRef,
+    expect(await deleteHostedSpace(racingEnv, { spaceReference: spaceRef })).toEqual({
+      deleted: false,
+      notifiedCount: 0,
     });
-    expect(deleteOutcome).toEqual({ deleted: false, notifiedCount: 0 });
-
-    // Because Statement 0 matched 0 rows and deleted_at did not match,
-    // Statements 2..N must NOT have deleted space_policy or memberspace_member!
-    const survivingPolicy = await env.ALTERAN_DB.prepare(
-      'SELECT uri FROM space_policy WHERE uri = ?',
-    )
-      .bind(space)
-      .first<{ readonly uri: string }>();
+    const survivingPolicy = await env.ALTERAN_DB.prepare('SELECT uri FROM space_policy WHERE uri = ?')
+      .bind(space).first<{ readonly uri: string }>();
     expect(survivingPolicy?.uri).toBe(space);
-    const survivingMember = await env.ALTERAN_DB.prepare(
-      'SELECT did FROM memberspace_member WHERE space = ?',
-    )
-      .bind(space)
-      .first<{ readonly did: string }>();
+    const survivingMember = await env.ALTERAN_DB.prepare('SELECT did FROM memberspace_member WHERE space = ?')
+      .bind(space).first<{ readonly did: string }>();
     expect(survivingMember?.did).toBe(BOB_DID);
+  });
+
+  it('publishes initial policy record atomically in createHostedSpace Batch 1 and clears stale syncer retries on recreate', async () => {
+    const { env } = await setupSpaceTestEnv();
+    const observedBatchSizes: number[] = [];
+    const trackedDatabase = new Proxy(env.ALTERAN_DB, {
+      get(target, property, receiver) {
+        if (property === 'batch') {
+          return (statements: Parameters<typeof target.batch>[0]) => {
+            observedBatchSizes.push(statements.length);
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const created = await createHostedSpace(
+      { ...env, ALTERAN_DB: trackedDatabase },
+      {
+        authorityDid: AUTHORITY_DID,
+        spaceType: SPACE_TYPE,
+        skey: 'atomic-create-pub',
+        policy: { $type: MEMBER_SPACE_POLICY_TYPE, publishPolicy: true },
+      },
+    );
+    expect(created.commit?.rev).toBeTruthy();
+    // Batch 1 = read (2 stmts), Batch 2 = atomic create+policy publish (5 stmts).
+    expect(observedBatchSizes.slice(0, 2)).toEqual([2, 5]);
+
+    const spaceRef = SpaceRef.parse(created.space);
+    await updateHostedSpace(env, {
+      spaceReference: spaceRef,
+      policy: { $type: MEMBER_SPACE_POLICY_TYPE, publishPolicy: false },
+    });
+    expect(
+      (await env.ALTERAN_DB.prepare('SELECT uri FROM space_record WHERE space = ?').bind(created.space).all()).results,
+    ).toEqual([]);
+
+    await putSyncerNotifyRegistration(env, {
+      space: created.space,
+      endpoint: SYNCER_ORIGIN,
+      token: 'stale-recreate-tok',
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    });
+    await deleteHostedSpace(env, {
+      spaceReference: spaceRef,
+      fetchImplementation: createRoutedPublicFetch(() => new Response(null, { status: 503 })),
+    });
+    const retriesBeforeRecreate = await env.ALTERAN_DB.prepare(
+      'SELECT COUNT(*) AS count FROM space_syncer_notification_retry WHERE space = ?',
+    ).bind(created.space).first<{ readonly count: number }>();
+    expect(retriesBeforeRecreate?.count).toBe(1);
+
+    // Winning recreate clears stale retries in Batch 1; losing recreate preserves winner's fresh retry row.
+    const racingRecreateEnv = {
+      ...env,
+      ALTERAN_DB: interceptFirstBatch(env.ALTERAN_DB, (batchIndex) => batchIndex === 2, async () => {
+        await createHostedSpace(env, {
+          authorityDid: AUTHORITY_DID,
+          spaceType: SPACE_TYPE,
+          skey: 'atomic-create-pub',
+          policy: { $type: MEMBER_SPACE_POLICY_TYPE, publishPolicy: true },
+        });
+        const afterWinner = await env.ALTERAN_DB.prepare(
+          'SELECT COUNT(*) AS count FROM space_syncer_notification_retry WHERE space = ?',
+        ).bind(created.space).first<{ readonly count: number }>();
+        expect(afterWinner?.count).toBe(0);
+        await env.ALTERAN_DB.prepare(
+          `INSERT INTO space_syncer_notification_retry
+             (space, endpoint, token, notice_json, attempts, retry_at, expires_at)
+           VALUES (?, ?, ?, ?, 0, ?, ?)`,
+        ).bind(created.space, SYNCER_ORIGIN, 'winner-tok', '{"$type":"fresh"}', Date.now(), Date.now() + 60_000).run();
+      }),
+    };
+    await expect(
+      createHostedSpace(racingRecreateEnv, {
+        authorityDid: AUTHORITY_DID,
+        spaceType: SPACE_TYPE,
+        skey: 'atomic-create-pub',
+        policy: { $type: MEMBER_SPACE_POLICY_TYPE, publishPolicy: false },
+      }),
+    ).rejects.toThrow(/Space already exists/);
+
+    const survivingRetries = await env.ALTERAN_DB.prepare(
+      'SELECT token FROM space_syncer_notification_retry WHERE space = ?',
+    ).bind(created.space).all<{ readonly token: string }>();
+    expect(survivingRetries.results).toEqual([{ token: 'winner-tok' }]);
+    const publishedPolicy = await env.ALTERAN_DB.prepare(
+      'SELECT collection, rkey FROM space_record WHERE space = ?',
+    ).bind(created.space).all<{ readonly collection: string; readonly rkey: string }>();
+    expect(publishedPolicy.results).toEqual([{ collection: 'com.atproto.space.policy', rkey: 'self' }]);
   });
 });
 
@@ -349,14 +389,10 @@ describe('notification registration cap, atomic expiry claim, and outbox non-res
         }),
       ),
     );
-    const succeeded = settled.filter((item) => item.status === 'fulfilled').length;
-    expect(succeeded).toBe(MAX_SYNCER_REGISTRATIONS_PER_ORIGIN);
-
+    expect(settled.filter((item) => item.status === 'fulfilled').length).toBe(MAX_SYNCER_REGISTRATIONS_PER_ORIGIN);
     const stored = await environment.ALTERAN_DB.prepare(
       'SELECT COUNT(*) AS count FROM space_notify_registration WHERE space = ?',
-    )
-      .bind(LOCAL_SPACE_URI)
-      .first<{ readonly count: number }>();
+    ).bind(LOCAL_SPACE_URI).first<{ readonly count: number }>();
     expect(stored?.count).toBe(MAX_SYNCER_REGISTRATIONS_PER_ORIGIN);
   });
 
@@ -401,8 +437,6 @@ describe('notification registration cap, atomic expiry claim, and outbox non-res
     expect(statementCount).toBe(2);
     expect(claimed).toEqual([{ endpoint: SYNCER_ORIGIN, token: 'atomic-lapsed' }]);
 
-    // Non-resurrection for space_notification_retry: if cron already cleared
-    // the row, markImmediateRepoUpdateRetryFailed must NOT re-insert it.
     const updatedRepoRetry = await markImmediateRepoUpdateRetryFailed(environment, {
       repo: AUTHORITY_DID,
       space: REMOTE_SPACE_URI,
@@ -410,33 +444,22 @@ describe('notification registration cap, atomic expiry claim, and outbox non-res
       nextRetryAtMs: nowMs + 60_000,
     });
     expect(updatedRepoRetry).toBe(false);
-    const repoRetryCount = await environment.ALTERAN_DB.prepare(
-      'SELECT COUNT(*) AS count FROM space_notification_retry',
-    ).first<{ readonly count: number }>();
-    expect(repoRetryCount?.count).toBe(0);
+    expect(
+      (await environment.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM space_notification_retry').first<{ readonly count: number }>())?.count,
+    ).toBe(0);
 
-    // Non-resurrection for space_syncer_notification_retry: if cron already
-    // delivered and deleted the #spaceDeleted row, a slow failing immediate
-    // dispatchSpaceDeletedNotices call must NOT re-insert it.
-    await environment.ALTERAN_DB.prepare(
-      'DELETE FROM space_syncer_notification_retry',
-    ).run();
+    await environment.ALTERAN_DB.prepare('DELETE FROM space_syncer_notification_retry').run();
     const capturing = createCapturingExecutionContext();
     dispatchSpaceDeletedNotices(
       environment,
       capturing.executionContext,
       SpaceRef.parse(LOCAL_SPACE_URI),
       [{ endpoint: SYNCER_ORIGIN, token: 'already-cleared' }],
-      {
-        fetchImplementation: createRoutedPublicFetch(
-          () => new Response(null, { status: 503 }),
-        ),
-      },
+      { fetchImplementation: createRoutedPublicFetch(() => new Response(null, { status: 503 })) },
     );
     await capturing.flush();
-    const syncerRetryCount = await environment.ALTERAN_DB.prepare(
-      'SELECT COUNT(*) AS count FROM space_syncer_notification_retry',
-    ).first<{ readonly count: number }>();
-    expect(syncerRetryCount?.count).toBe(0);
+    expect(
+      (await environment.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM space_syncer_notification_retry').first<{ readonly count: number }>())?.count,
+    ).toBe(0);
   });
 });

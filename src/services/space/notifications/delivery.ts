@@ -213,8 +213,9 @@ export async function dispatchRepoUpdateNotification(
           nowMs,
         },
       );
+      let queued = false;
       if (nextState.tag === 'scheduledForRetry') {
-        await upsertRepoUpdateRetry(environment, {
+        queued = await upsertRepoUpdateRetry(environment, {
           repo: input.writerDid,
           space: spaceUri,
           repoRev: input.commit.rev,
@@ -224,11 +225,13 @@ export async function dispatchRepoUpdateNotification(
           expiresAtMs: nextState.expiresAtMs,
         });
       }
-      logger.warn('space_local_notification_queued_for_retry', {
-        space: spaceUri,
-        repo: input.writerDid,
-        error: errorMessage(error),
-      });
+      if (queued) {
+        logger.warn('space_local_notification_queued_for_retry', {
+          space: spaceUri,
+          repo: input.writerDid,
+          error: errorMessage(error),
+        });
+      }
     }
     return;
   }
