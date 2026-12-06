@@ -275,4 +275,67 @@ describe('com.atproto.server.getServiceAuth policy', () => {
     expect(payload.lxm).toBeUndefined();
     expect(payload.exp - payload.iat).toBe(60);
   });
+
+  it('rejects method-less service auth for app passwords and OAuth tokens', async () => {
+    const env = await serviceAuthEnv();
+    const params = new URLSearchParams({ aud: 'did:web:api.bsky.app#bsky_appview' });
+
+    for (const scope of [AuthScope.AppPass, AuthScope.AppPassPrivileged]) {
+      const token = await bearerToken(env, scope);
+      const response = await callBearer(env, token, params);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ error: 'ScopeMissingError' });
+    }
+
+    const key = await makeDpopKey();
+    const oauth = await oauthToken(env, key, 'atproto transition:generic');
+    const oauthResponse = await callDpop(env, oauth, key, params);
+    expect(oauthResponse.status).toBe(403);
+    expect(await oauthResponse.json()).toMatchObject({ error: 'ScopeMissingError' });
+  });
+
+  it('blocks space, memberspace, and managedspace methods for all credentials', async () => {
+    const env = await serviceAuthEnv();
+    const spaceMethods = [
+      'com.atproto.space.notifyRepoUpdate',
+      'COM.ATPROTO.SPACE.notifyCredentialsRevoked',
+      'com.atproto.memberspace.putMember',
+      'com.atproto.managedspace.checkAccess',
+    ];
+
+    const fullToken = await bearerToken(env, AuthScope.Access);
+    for (const lxm of spaceMethods) {
+      const response = await callBearer(env, fullToken, new URLSearchParams({
+        aud: 'did:web:space-host.example',
+        lxm,
+      }));
+      expect(response.status).toBe(401);
+      expect(await response.json()).toMatchObject({ error: 'InvalidToken' });
+    }
+  });
+
+  it('rejects self-targeting audiences even for full-access credentials', async () => {
+    const env = await serviceAuthEnv({
+      PDS_HOSTNAME: 'my-pds.example',
+      PDS_HANDLE: 'alice.example',
+    });
+    const fullToken = await bearerToken(env, AuthScope.Access);
+    const selfAudiences = [
+      did,
+      `${did}#atproto_pds`,
+      'did:web:my-pds.example',
+      'did:web:my-pds.example#atproto_pds',
+      'did:web:alice.example',
+      'did:web:alice.example#atproto_pds',
+    ];
+
+    for (const aud of selfAudiences) {
+      const response = await callBearer(env, fullToken, new URLSearchParams({
+        aud,
+        lxm: 'app.bsky.feed.getTimeline',
+      }));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'InvalidRequest' });
+    }
+  });
 });

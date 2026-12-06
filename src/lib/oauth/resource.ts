@@ -1,5 +1,6 @@
 import type { Env } from '../../env';
 import { errorCode, errorMessage } from '../errors';
+import { getRuntimeString, resolveSecret } from '../secrets';
 import { verifyAccessToken } from '../session-tokens';
 import { decodeProtectedHeader, importJWK, compactVerify, type JWK as JoseJWK } from 'jose';
 import { cleanupExpiredOAuthReplaySecrets, createSecretOnce, getOAuthSession, getSecret, setSecret } from '../../db/account';
@@ -189,6 +190,13 @@ async function verifyAccessTokenOrThrow(env: Env, token: string, opts: { allowOA
   }
 
   if (!payloadJwt || !payloadJwt.sub) {
+    throw new ResourceAuthError('invalid_token');
+  }
+  const configuredDid =
+    (await resolveSecret(env.PDS_DID)) ||
+    (await getRuntimeString(env, 'PDS_DID', '')) ||
+    '';
+  if (!configuredDid || payloadJwt.sub !== configuredDid) {
     throw new ResourceAuthError('invalid_token');
   }
   const isOAuthToken = !!(payloadJwt.cnf as any)?.jkt;

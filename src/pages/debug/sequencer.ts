@@ -1,10 +1,13 @@
 import type { APIContext } from 'astro';
-import { errorMessage } from '../../lib/errors';
+import { isLocalDebugAllowed } from '../../lib/local-debug';
 
 export const prerender = false;
 
-export async function GET({ locals }: APIContext) {
+export async function GET({ locals, request }: APIContext) {
   const { env } = locals;
+  if (!isLocalDebugAllowed(env, request)) {
+    return new Response('Not Found', { status: 404 });
+  }
 
   if (!env.ALTERAN_SEQUENCER) {
     return new Response(JSON.stringify({ error: 'SequencerNotConfigured' }), {
@@ -16,13 +19,26 @@ export async function GET({ locals }: APIContext) {
   try {
     const id = env.ALTERAN_SEQUENCER.idFromName('default');
     const stub = env.ALTERAN_SEQUENCER.get(id);
-    const response = await stub.fetch(new Request('http://internal/metrics') as any);
+    const metricsRequest = new Request('http://internal/metrics');
+    const response = await stub.fetch(
+      metricsRequest as unknown as Parameters<typeof stub.fetch>[0],
+    );
     const text = await response.text();
-    return new Response(text, { status: response.status, headers: { 'Content-Type': 'application/json' } });
-  } catch (e) {
-    return new Response(JSON.stringify({ error: 'InternalError', message: String(errorMessage(e) || e) }), {
-      status: 500,
+    return new Response(text, {
+      status: response.status,
       headers: { 'Content-Type': 'application/json' },
     });
+  } catch (error) {
+    console.error('Failed to fetch sequencer metrics:', error);
+    return new Response(
+      JSON.stringify({
+        error: 'InternalError',
+        message: 'Failed to fetch sequencer metrics',
+      }),
+      {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      },
+    );
   }
 }

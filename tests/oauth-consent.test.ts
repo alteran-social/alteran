@@ -136,12 +136,17 @@ describe('OAuth single-user consent', () => {
     }
   });
 
-  it('renders deny without password constraint validation', async () => {
+  it('renders deny without password constraint validation and sets clickjacking/CSP headers', async () => {
     const restore = mockClientMetadata(clientId);
     try {
       const env = await makeEnv();
       await seedPar(env);
       const res = await consentGet({ locals: { env }, request: new Request(`https://pds.example/oauth/consent?request_uri=${encodeURIComponent(requestUri)}`) } as any);
+      expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+      expect(res.headers.get('Content-Security-Policy')).toBe(
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+      );
+      expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
       const html = await res.text();
       expect(html).toContain('name="password" type="password" autocomplete="current-password" required');
       expect(html).toContain('name="decision" value="deny" type="submit" formnovalidate');

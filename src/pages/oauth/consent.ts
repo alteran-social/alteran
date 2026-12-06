@@ -8,24 +8,55 @@ import {
   isSameOriginPost,
   loginHintMatchesSingleUser,
   publicPdsOrigin,
+  renderConsentPermissionItemHtml,
+  renderUniversalSpaceWarningHtml,
   reserveConsentPasswordAttempt,
   redirectWithCode,
   redirectWithOAuthError,
 } from '../../lib/oauth/consent';
 import { resolveClientMetadata } from '../../lib/oauth/clients';
-import { consentPermissions, describeConsentPermission } from '../../lib/oauth/consent-scopes';
+import {
+  describeConsentPermission,
+  resolveConsentPermissions,
+  type ResolvedConsentPermissions,
+} from '../../lib/oauth/consent-scopes';
+import { isLexiconResolutionError } from '../../lib/oauth/lexicon-resolver';
 import { isLoopbackClientId } from '../../lib/oauth/loopback-client';
+import { getRuntimeString } from '../../lib/secrets';
 
 export const prerender = false;
 
-function parseRequestUri(v: string | null): string | null {
-  const p = 'urn:ietf:params:oauth:request_uri:';
-  if (!v || !v.startsWith(p)) return null;
-  const id = v.slice(p.length);
-  return /^[A-Za-z0-9]+$/.test(id) ? id : null;
+const CONSENT_SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  'X-Frame-Options': 'DENY',
+  'Content-Security-Policy':
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+  'Referrer-Policy': 'no-referrer',
+};
+
+function withConsentSecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [headerName, headerValue] of Object.entries(CONSENT_SECURITY_HEADERS)) {
+    headers.set(headerName, headerValue);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
-export async function GET({ locals, request }: APIContext) {
+function parseRequestUri(value: string | null): string | null {
+  const prefix = 'urn:ietf:params:oauth:request_uri:';
+  if (!value || !value.startsWith(prefix)) return null;
+  const identifier = value.slice(prefix.length);
+  return /^[A-Za-z0-9]+$/.test(identifier) ? identifier : null;
+}
+
+export async function GET(context: APIContext): Promise<Response> {
+  return withConsentSecurityHeaders(await handleConsentGet(context));
+}
+
+async function handleConsentGet({ locals, request }: APIContext): Promise<Response> {
   const { env } = locals;
   const url = new URL(request.url);
   const request_uri = url.searchParams.get('request_uri');
@@ -47,6 +78,22 @@ export async function GET({ locals, request }: APIContext) {
     return redirectWithOAuthError(par.redirect_uri, 'login_required', par.state, issuer, 'login_hint does not match this PDS account');
   }
 
+  const configuredDid = (await getRuntimeString(env, 'PDS_DID', '')) ?? '';
+  let resolvedConsent: ResolvedConsentPermissions;
+  try {
+    resolvedConsent = await resolveConsentPermissions(env, par.scope, {
+      acceptLanguage: request.headers.get('accept-language'),
+      userDid: configuredDid || undefined,
+      signal: request.signal,
+    });
+  } catch (error) {
+    if (isLexiconResolutionError(error)) {
+      await deletePar(env, id);
+      return redirectWithOAuthError(par.redirect_uri, 'invalid_scope', par.state, issuer, error.message);
+    }
+    throw error;
+  }
+
   // A loopback client_id is self-declared: any local program can present it,
   // so it gets a fixed name and nothing it supplies is used as one.
   const isLoopbackClient = isLoopbackClientId(par.client_id);
@@ -61,9 +108,27 @@ export async function GET({ locals, request }: APIContext) {
     }
   }
 
-  const permissionItems = consentPermissions(par.scope)
-    .map((permission) => `<li>${htmlEscape(describeConsentPermission(permission))}</li>`)
+  const permissionItems = resolvedConsent.permissions
+    .map((permission) => {
+      const description = describeConsentPermission(permission);
+      if (permission.tag !== 'space') {
+        return renderConsentPermissionItemHtml(description);
+      }
+      return renderConsentPermissionItemHtml(description, {
+        warnings: permission.warnings,
+        authorityDid: permission.authorityDisplay.tag === 'did'
+          ? permission.authorityDisplay.did
+          : undefined,
+        authorityHandle: permission.authorityDisplay.tag === 'did'
+          ? permission.authorityDisplay.handle
+          : undefined,
+        permissionSetTitle: permission.fromPermissionSet?.title,
+      });
+    })
     .join('\n    ');
+  const universalSpaceWarning = renderUniversalSpaceWarningHtml(
+    resolvedConsent.hasUniversalSpaceWarning,
+  );
   const unverifiedClientNotice = isLoopbackClient
     ? '<p class="warning">This is a local development client running on your own computer. Its identity cannot be verified, so only continue if you started this sign-in yourself.</p>'
     : '';
@@ -84,12 +149,19 @@ export async function GET({ locals, request }: APIContext) {
     button { margin-top: .75rem; padding: .75rem; }
     code { overflow-wrap: anywhere; }
     .scope { color: #555; font-size: .85rem; }
-    .warning { border-left: .25rem solid #b45309; padding: .5rem .75rem; background: #fef3c7; color: #1f2937; }
+    .warning { border-left: .25rem solid #b45309; padding: .5rem .75rem; background: #fef3c7; color: #1f2937; margin: .75rem 0; }
+    .warning-danger { border-left-color: #b91c1c; background: #fee2e2; color: #7f1d1d; }
+    .badge { display: inline-block; font-size: .75rem; font-weight: 600; padding: .1rem .4rem; border-radius: .25rem; margin-left: .35rem; }
+    .badge-warning { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
+    .badge-danger { background: #fee2e2; color: #991b1b; border: 1px solid #ef4444; }
+    .authority-meta, .permission-set-meta { display: block; font-size: .85rem; color: #4b5563; margin-top: .15rem; }
+    .unverified-handle { font-weight: 600; color: #b45309; }
   </style>
 </head>
 <body>
   <h1>Authorize ${htmlEscape(clientName)}</h1>
   ${unverifiedClientNotice}
+  ${universalSpaceWarning}
   <p>${htmlEscape(clientName)} (<code>${htmlEscape(par.client_id)}</code>) is asking for permission to:</p>
   <ul>
     ${permissionItems}
@@ -114,7 +186,11 @@ export async function GET({ locals, request }: APIContext) {
   });
 }
 
-export async function POST({ locals, request }: APIContext) {
+export async function POST(context: APIContext): Promise<Response> {
+  return withConsentSecurityHeaders(await handleConsentPost(context));
+}
+
+async function handleConsentPost({ locals, request }: APIContext): Promise<Response> {
   const { env } = locals;
   if (!isSameOriginPost(request)) {
     return new Response(JSON.stringify({ error: 'invalid_request', error_description: 'same-origin POST required' }), {

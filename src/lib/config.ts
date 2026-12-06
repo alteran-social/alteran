@@ -113,6 +113,11 @@ export function validateConfig(env: Env): ConfigValidationResult {
     warnings.push('REPO_SIGNING_KEY is not set - repository commits will not be signed');
   }
 
+  // Check for Spaces KEM key
+  if (!env.REPO_KEM_KEY) {
+    warnings.push('REPO_KEM_KEY is not set - ATProto Spaces #atproto_kem MAC authentication will be unavailable');
+  }
+
   // Service-auth uses REPO_SIGNING_KEY (secp256k1). No separate service key required.
 
   const valid = missing.length === 0;
@@ -217,6 +222,7 @@ export function getConfig(env: Env) {
 
     // Optional
     repoSigningKey: env.REPO_SIGNING_KEY,
+    repoKemKey: env.REPO_KEM_KEY,
     hostname: env.PDS_HOSTNAME,
     accessTtlSec: env.PDS_ACCESS_TTL_SEC ? parseInt(env.PDS_ACCESS_TTL_SEC) : 3600,
     refreshTtlSec: env.PDS_REFRESH_TTL_SEC ? parseInt(env.PDS_REFRESH_TTL_SEC) : 2592000,

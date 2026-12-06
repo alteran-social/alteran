@@ -178,3 +178,48 @@ export function htmlEscape(value: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
+
+export function renderUniversalSpaceWarningHtml(hasUniversalSpaceWarning: boolean): string {
+  if (!hasUniversalSpaceWarning) return '';
+  return '<div class="warning warning-danger" role="alert"><strong>Warning: Universal Space Access</strong> — This application is requesting wildcard access (<code>space:*?authority=*</code>) to all private spaces across all authorities. Only continue if you completely trust this application.</div>';
+}
+
+export function renderConsentPermissionItemHtml(
+  description: string,
+  details?: {
+    readonly warnings?: readonly ('universal_wildcard' | 'wildcard_collection' | 'manage_spaces')[];
+    readonly authorityDid?: string;
+    readonly authorityHandle?: string | null;
+    readonly permissionSetTitle?: string;
+  },
+): string {
+  const badges: string[] = [];
+  for (const warning of details?.warnings ?? []) {
+    switch (warning) {
+      case 'universal_wildcard':
+        badges.push('<span class="badge badge-danger">Warning: Universal space wildcard</span>');
+        break;
+      case 'wildcard_collection':
+        badges.push('<span class="badge badge-warning">Warning: All collections (*)</span>');
+        break;
+      case 'manage_spaces':
+        badges.push('<span class="badge badge-warning">Warning: Space management</span>');
+        break;
+    }
+  }
+
+  const badgeHtml = badges.length > 0 ? ` ${badges.join(' ')}` : '';
+  const authorityDetailHtml = details?.authorityDid
+    ? ` <span class="authority-meta">Authority: ${
+      details.authorityHandle
+        ? `@${htmlEscape(details.authorityHandle)}`
+        : '<span class="unverified-handle">handle.invalid</span>'
+    } (<code>${htmlEscape(details.authorityDid)}</code>)</span>`
+    : '';
+  const permissionSetHtml = details?.permissionSetTitle
+    ? ` <span class="permission-set-meta">[via ${htmlEscape(details.permissionSetTitle)}]</span>`
+    : '';
+
+  return `<li>${htmlEscape(description)}${badgeHtml}${authorityDetailHtml}${permissionSetHtml}</li>`;
+}
+

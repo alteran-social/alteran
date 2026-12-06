@@ -63,7 +63,7 @@ describe('repo write pure constraints', () => {
       createdAt: '2026-05-13T00:00:00.000Z',
       embed: {
         $type: 'lex:app.bsky.embed.images',
-        images: [{ image: blob('image/png', 1_000_001), alt: '' }],
+        images: [{ image: blob('image/png', 2_000_001), alt: '' }],
       },
     };
 

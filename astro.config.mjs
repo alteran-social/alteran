@@ -15,7 +15,7 @@ export default defineConfig({
   },
   integrations: [
     icon(),
-    alteran({ debugRoutes: true, includeRootEndpoint: true }),
+    alteran({ debugRoutes: false, includeRootEndpoint: true }),
   ],
   env: {
     schema: {
@@ -82,6 +82,11 @@ export default defineConfig({
         optional: true,
       }),
       REPO_SIGNING_KEY: envField.string({
+        context: "server",
+        access: "secret",
+        optional: true,
+      }),
+      REPO_KEM_KEY: envField.string({
         context: "server",
         access: "secret",
         optional: true,

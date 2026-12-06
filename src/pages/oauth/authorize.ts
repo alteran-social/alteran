@@ -1,6 +1,8 @@
 import type { APIContext } from 'astro';
 import { deletePar, loadPar } from '../../lib/oauth/store';
 import { loginHintMatchesSingleUser, publicPdsOrigin, redirectWithOAuthError } from '../../lib/oauth/consent';
+import { isLexiconResolutionError } from '../../lib/oauth/lexicon-resolver';
+import { validateRequiredScopeLexicons } from '../../lib/oauth/token-scope';
 
 export const prerender = false;
 
@@ -48,6 +50,16 @@ export async function GET({ locals, request }: APIContext) {
   if (frontChannelPrompt.includes('none') || parPrompt.includes('none')) {
     await deletePar(env, id);
     return redirectWithOAuthError(par.redirect_uri, 'login_required', par.state, issuer);
+  }
+
+  try {
+    await validateRequiredScopeLexicons(env, par.scope, { signal: request.signal });
+  } catch (error) {
+    if (isLexiconResolutionError(error)) {
+      await deletePar(env, id);
+      return redirectWithOAuthError(par.redirect_uri, 'invalid_scope', par.state, issuer, error.message);
+    }
+    throw error;
   }
 
   const consentUrl = new URL('/oauth/consent', issuer);

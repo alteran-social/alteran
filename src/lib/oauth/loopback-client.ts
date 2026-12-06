@@ -47,6 +47,9 @@ export function resolveLoopbackClient(clientId: string): LoopbackClientResolutio
   if (!scopeValues.includes('atproto')) {
     return invalid('"scope" must include atproto');
   }
+  if (new Set(scopeValues).size !== scopeValues.length) {
+    return invalid('"scope" must not contain duplicate values');
+  }
   // The client_id is shown on the consent screen, so free text in it could
   // pose as a trusted name. Only real scope values are allowed through.
   if (!scopeValues.every(isSupportedOAuthScopeValue)) {

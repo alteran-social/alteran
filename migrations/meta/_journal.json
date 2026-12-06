@@ -99,6 +99,13 @@
       "when": 1778785650076,
       "tag": "0013_app_password",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796486296424,
+      "tag": "0014_luxuriant_doctor_spectrum",
+      "breakpoints": true
     }
   ]
 }

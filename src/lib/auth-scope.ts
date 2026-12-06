@@ -1,6 +1,15 @@
 import { isValidNsid } from '@atproto/syntax';
 import { mimeMatches } from './mime';
 import { isChatMethod, isPrivilegedMethod, lexiconMethodIn } from './privileged-method';
+import { isProtectedSpaceMethod } from './space-protected-methods';
+import {
+  matchesSpaceScope,
+  parseSpaceScope,
+  type ParsedSpaceScope,
+  type SpaceScopeOperation,
+  type SpaceScopeTarget,
+} from './oauth/space-scope';
+import { parseIncludeScope, type ParsedIncludeScope } from './oauth/permission-set';
 
 export const AuthScope = {
   Access: 'com.atproto.access',
@@ -70,7 +79,7 @@ const REPO_ACTIONS = new Set(['create', 'update', 'delete']);
 const ACCOUNT_ACTIONS = new Set(['read', 'manage']);
 const ACCOUNT_ATTRIBUTES = new Set(['email', 'repo', 'status']);
 const IDENTITY_ATTRIBUTES = new Set(['handle', '*']);
-const OAUTH_RESOURCE_TYPES = new Set(['repo', 'rpc', 'blob', 'identity', 'account']);
+const OAUTH_RESOURCE_TYPES = new Set(['repo', 'rpc', 'blob', 'identity', 'account', 'space', 'include']);
 const TRANSITION_GENERIC_BLOCKED_RPC = new Set([
   'chat.bsky.actor.deleteAccount',
   'com.atproto.admin.sendEmail',
@@ -219,6 +228,11 @@ export function canUploadBlob(access: AuthAccessContext, mimeType: string): bool
   return parts.some((part) => oauthPermissionAllowsBlob(part, mimeType));
 }
 
+export function isTransitionGenericBlockedRpc(lexiconMethod: string): boolean {
+  return lexiconMethodIn(TRANSITION_GENERIC_BLOCKED_RPC, lexiconMethod) ||
+    isProtectedSpaceMethod(lexiconMethod);
+}
+
 export function canMakeRpcCall(
   access: AuthAccessContext,
   lxm: string | null | undefined,
@@ -227,18 +241,81 @@ export function canMakeRpcCall(
   if (access.isTakendown || access.isSignupQueued) return false;
   if (access.isFullAccess) return true;
   if (access.isAppPassword) {
+    if (!lxm || isProtectedSpaceMethod(lxm)) return false;
     return access.isPrivileged || !isPrivilegedAppPasswordMethod(lxm);
   }
   if (!access.isOAuth || !lxm || !aud) return false;
+  if (isProtectedSpaceMethod(lxm)) return false;
   const parts = oauthScopeParts(access.scope);
   if (!parts) return false;
   if (oauthScopeAllowsTransitionChat(access.scope) && isChatRpc(lxm)) return true;
   if (
     parts.includes(OAUTH_TRANSITION_GENERIC) &&
     !isChatRpc(lxm) &&
-    !lexiconMethodIn(TRANSITION_GENERIC_BLOCKED_RPC, lxm)
+    !isTransitionGenericBlockedRpc(lxm)
   ) return true;
   return parts.some((part) => oauthPermissionAllowsRpc(part, lxm, aud));
+}
+
+export type SpaceAccessTarget = SpaceScopeTarget;
+export type SpaceAccessOperation = SpaceScopeOperation;
+export type SpaceAccessOptions = {
+  readonly allowTakendown?: boolean;
+};
+
+export function canAccessSpace(
+  access: AuthAccessContext,
+  target: SpaceAccessTarget,
+  operation: SpaceAccessOperation,
+  options?: SpaceAccessOptions,
+): boolean {
+  if (access.isSignupQueued || access.accountStatus === 'deleted') return false;
+  if (
+    (access.isTakendown || access.accountStatus === 'suspended') &&
+    !options?.allowTakendown
+  ) {
+    return false;
+  }
+  if (access.isAppPassword) return false;
+  if (access.isFullAccess) return true;
+  if (access.kind === 'takendown' && options?.allowTakendown) {
+    return 'action' in operation && (operation.action === 'read' || operation.action === 'read_self');
+  }
+  if (!access.isOAuth) return false;
+
+  const parts = oauthScopeParts(access.scope);
+  if (!parts) return false;
+  // transition:generic intentionally never grants space access.
+  return parts.some((part) => {
+    const parsed = parseSpaceScope(part);
+    return parsed !== null && matchesSpaceScope(parsed, target, operation);
+  });
+}
+
+export function canDeleteAnyCollectionInSpace(
+  access: AuthAccessContext,
+  target: SpaceAccessTarget,
+): boolean {
+  if (access.isSignupQueued || access.accountStatus === 'deleted') return false;
+  if (access.isTakendown || access.accountStatus === 'suspended') return false;
+  if (access.isAppPassword) return false;
+  if (access.isFullAccess) return true;
+  if (!access.isOAuth) return false;
+
+  const parts = oauthScopeParts(access.scope);
+  if (!parts) return false;
+  return parts.some((part) => {
+    const parsed = parseSpaceScope(part);
+    if (parsed === null || parsed.authority === 'self') return false;
+    if (parsed.spaceType !== '*' && parsed.spaceType !== target.spaceType) return false;
+    if (parsed.authority !== '*' && parsed.authority !== target.authority) return false;
+    if (parsed.skey !== '*' && parsed.skey !== target.skey) return false;
+    return (
+      parsed.action.includes('delete') &&
+      parsed.collection !== undefined &&
+      parsed.collection.length > 0
+    );
+  });
 }
 
 function oauthScopeParts(scope: unknown): string[] | null {
@@ -266,7 +343,9 @@ export type ParsedPermissionScope =
   | { resource: 'rpc'; lxms: string[]; aud: string }
   | { resource: 'blob'; accepts: string[] }
   | { resource: 'account'; attr: string; action: 'read' | 'manage' }
-  | { resource: 'identity'; attr: string };
+  | { resource: 'identity'; attr: string }
+  | ParsedSpaceScope
+  | ParsedIncludeScope;
 
 export function parsePermissionScope(scope: string): ParsedPermissionScope | null {
   if (!/^[\x21-\x7e]+$/.test(scope)) return null;
@@ -294,6 +373,10 @@ export function parsePermissionScope(scope: string): ParsedPermissionScope | nul
       return parseAccountScope(positional, params);
     case 'identity':
       return parseIdentityScope(positional, params);
+    case 'space':
+      return parseSpaceScope(scope);
+    case 'include':
+      return parseIncludeScope(scope);
   }
   return null;
 }

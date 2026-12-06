@@ -269,7 +269,7 @@ describe('canonical public host identity surfaces', () => {
 
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
-      expect(String(input)).toBe(`https://plc.directory/${did}/data`);
+      expect(String(input)).toBe(`https://plc.directory/${encodeURIComponent(did)}/data`);
       return new Response(JSON.stringify({ rotationKeys: ['did:key:zRotation'] }), {
         headers: { 'Content-Type': 'application/json' },
       });

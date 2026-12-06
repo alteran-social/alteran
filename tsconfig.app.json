@@ -1,9 +1,9 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "target": "ES2021",
+    "target": "ES2022",
     "module": "ESNext",
-    "lib": ["ES2021", "WebWorker"],
+    "lib": ["ES2022", "ESNext.Disposable", "WebWorker"],
     "types": ["@cloudflare/workers-types"]
   },
   "include": [

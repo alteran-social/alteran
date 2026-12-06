@@ -24,3 +24,6 @@ node_modules/
 
 # local dev-only secrets for wrangler
 .dev.vars
+
+# quint / apalache verification output
+_apalache-out/

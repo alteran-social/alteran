@@ -25,7 +25,7 @@ import {
 } from './helpers/repo-write';
 
 describe('repo write blobs', () => {
-  it('returns canonical metadata for duplicate uploads', async () => {
+  it('returns current upload metadata without leaking stored MIME or double-counting quota for duplicate uploads', async () => {
     const env = await makeEnv();
     const bytes = new TextEncoder().encode('duplicate upload');
 
@@ -56,7 +56,14 @@ describe('repo write blobs', () => {
       },
     )));
     expect(second.status).toBe(200);
-    expect(await json(second)).toEqual(firstBody);
+    expect(await json(second)).toEqual({
+      blob: {
+        $type: 'blob',
+        ref: firstBody.blob.ref,
+        mimeType: 'image/jpeg',
+        size: bytes.byteLength,
+      },
+    });
 
     const quota = await getBlobQuota(env, String(env.PDS_DID));
     expect(quota.total_bytes).toBe(bytes.byteLength);
@@ -78,7 +85,7 @@ describe('repo write blobs', () => {
     )));
 
     expect(res.status).toBe(400);
-    expect((await json(res)).error).toBe('InvalidRequest');
+    expect((await json(res)).error).toBe('InvalidToken');
     const rows = await env.ALTERAN_DB.prepare('SELECT cid FROM blob').all();
     expect(rows.results).toHaveLength(0);
   });

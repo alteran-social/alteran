@@ -7,6 +7,7 @@
 
 import { describe, it as test } from "./helpers/bdd";
 import { expect } from "@std/expect";
+import { SignJWT } from "jose";
 import { makeEnv } from "./helpers/env";
 import { signJwt, verifyJwt } from "../src/lib/jwt";
 import { cleanupExpiredTokens, lazyCleanupExpiredTokens } from "../src/lib/token-cleanup";
@@ -62,6 +63,24 @@ describe("Authentication", () => {
       const env = await makeEnv();
       expect(await verifyJwt(env, "not-a-token")).toBeNull();
       expect(await verifyJwt(env, "only.two")).toBeNull();
+      expect(await verifyJwt(env, "!!!.@@@.###")).toBeNull();
+    });
+
+    test("should reject legacy HS256 typ:JWT tokens signed with dev-access or REFRESH_TOKEN", async () => {
+      const env = await makeEnv({ REFRESH_TOKEN: "legacy-access-secret" });
+      const now = Math.floor(Date.now() / 1000);
+      for (const secret of ["dev-access", "dev-refresh", "legacy-access-secret"]) {
+        const legacyToken = await new SignJWT({
+          sub: "did:example:test",
+          scope: "com.atproto.access",
+          t: "access",
+        })
+          .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+          .setIssuedAt(now)
+          .setExpirationTime(now + 3600)
+          .sign(new TextEncoder().encode(secret));
+        expect(await verifyJwt(env, legacyToken)).toBeNull();
+      }
     });
 
     test("should reject tokens minted by a different secret store", async () => {

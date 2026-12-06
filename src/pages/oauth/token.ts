@@ -22,6 +22,8 @@ import {
   type OauthTokenFormSummary,
   type OauthTokenStage,
 } from '../../lib/oauth/observability';
+import { isLexiconResolutionError } from '../../lib/oauth/lexicon-resolver';
+import { materializeTokenScope } from '../../lib/oauth/token-scope';
 
 export const prerender = false;
 
@@ -46,9 +48,9 @@ export async function POST({ locals, request }: APIContext) {
       form: formSummary as Record<string, unknown> | null,
     });
 
-  const fail = (stage: OauthTokenStage, code: string, desc: string): Response => {
+  const fail = (stage: OauthTokenStage, code: string, desc: string, status = 400): Response => {
     log(stage, { error: new Error(desc) });
-    return jsonError(code, desc);
+    return jsonError(code, desc, status);
   };
 
   try {
@@ -87,12 +89,25 @@ export async function POST({ locals, request }: APIContext) {
         log('client_auth', { error: wrapped });
         throw wrapped;
       }
+
+      let expandedScope: string;
+      try {
+        expandedScope = await materializeTokenScope(env, rec.scope, rec.did, {
+          signal: request.signal,
+        });
+      } catch (error) {
+        if (isLexiconResolutionError(error)) {
+          return fail('session_issue', 'invalid_request', error.message, 400);
+        }
+        throw error;
+      }
+
       await consumeDpopVerificationJti(env, ver);
 
       const sessionId = crypto.randomUUID().replace(/-/g, '');
       const accessJti = crypto.randomUUID().replace(/-/g, '');
       const { accessJwt, refreshJwt, accessPayload, refreshPayload, refreshExpiry } = await issueSessionTokens(env, rec.did, {
-        accessScope: rec.scope,
+        accessScope: expandedScope,
         clientId: rec.client_id,
         dpopJkt: rec.dpopJkt,
         oauthSessionId: sessionId,
@@ -103,6 +118,8 @@ export async function POST({ locals, request }: APIContext) {
         tag: 'created',
         now: Math.floor(Date.now() / 1000),
       });
+      // Persist the raw granted scope (keeping include: and bare space: scopes)
+      // so dynamic lexicon declaration updates apply on future refreshes.
       await createOAuthSession(env, {
         id: sessionId,
         did: rec.did,
@@ -137,7 +154,7 @@ export async function POST({ locals, request }: APIContext) {
         token_type: 'DPoP',
         expires_in,
         refresh_token: refreshJwt,
-        scope: rec.scope,
+        scope: expandedScope,
         sub: rec.did,
       }, await getAuthzNonce(env));
     }
@@ -185,11 +202,24 @@ export async function POST({ locals, request }: APIContext) {
         log('client_auth', { error: wrapped });
         throw wrapped;
       }
+
+      let expandedScope: string;
+      try {
+        expandedScope = await materializeTokenScope(env, session.scope, session.did, {
+          signal: request.signal,
+        });
+      } catch (error) {
+        if (isLexiconResolutionError(error)) {
+          return fail('session_issue', 'server_error', error.message, 500);
+        }
+        throw error;
+      }
+
       await consumeDpopVerificationJti(env, ver);
 
       const accessJti = crypto.randomUUID().replace(/-/g, '');
       const { accessJwt, refreshJwt, accessPayload, refreshPayload, refreshExpiry } = await issueSessionTokens(env, session.did, {
-        accessScope: session.scope,
+        accessScope: expandedScope,
         clientId: session.clientId,
         dpopJkt: session.dpopJkt,
         oauthSessionId: session.id,
@@ -199,6 +229,9 @@ export async function POST({ locals, request }: APIContext) {
         tag: 'refreshed',
         currentExpiresAt: session.expiresAt,
       });
+      const clientAuthMethod = session.clientAuthMethod === 'private_key_jwt'
+        ? 'private_key_jwt'
+        : 'none';
       await storeRefreshToken(env, {
         id: refreshPayload.jti,
         did: session.did,
@@ -207,7 +240,7 @@ export async function POST({ locals, request }: APIContext) {
         tokenKind: 'oauth',
         oauthSessionId: session.id,
         clientId: session.clientId,
-        clientAuthMethod: session.clientAuthMethod as any,
+        clientAuthMethod,
         clientAuthKeyId: session.clientAuthKeyId,
         dpopJkt: session.dpopJkt,
         oauthScope: session.scope,
@@ -233,7 +266,7 @@ export async function POST({ locals, request }: APIContext) {
         token_type: 'DPoP',
         expires_in: accessExpiresIn(accessPayload),
         refresh_token: refreshJwt,
-        scope: session.scope,
+        scope: expandedScope,
         sub: session.did,
       }, await getAuthzNonce(env));
     }
@@ -260,7 +293,7 @@ function tokenResponse(body: Record<string, unknown>, nonce: string): Response {
   return new Response(JSON.stringify(body), { status: 200, headers });
 }
 
-function jsonError(code: string, desc?: string): Response {
+function jsonError(code: string, desc?: string, status = 400): Response {
   const headers = new Headers({ 'Content-Type': 'application/json' });
-  return new Response(JSON.stringify({ error: code, error_description: desc }), { status: 400, headers });
+  return new Response(JSON.stringify({ error: code, error_description: desc }), { status, headers });
 }

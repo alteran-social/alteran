@@ -89,6 +89,7 @@ describe("published TypeScript package surface", () => {
     ) as NpmPackageConfig;
 
     expect(denoConfig.publish.include).toContain("src/**/*.ts");
+    expect(denoConfig.publish.include).toContain("types/worker.d.ts");
     expect(packageConfig.files).toContain("src");
 
     for (const route of packagedWellKnownRoutes) {
