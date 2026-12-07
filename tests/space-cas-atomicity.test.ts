@@ -1,5 +1,4 @@
-import { describe, it } from './helpers/bdd';
-import { expect } from '@std/expect';
+import { describe, it, expect } from "bun:test";
 import { type DidString, SpaceRef } from '@atproto/syntax';
 import { generateTid } from '../src/lib/commit';
 import {

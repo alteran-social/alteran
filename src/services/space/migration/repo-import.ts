@@ -74,7 +74,7 @@ export function resolveMaxSpaceImportBytes(environment: Env): number {
   return DEFAULT_MAX_SPACE_IMPORT_BYTES;
 }
 
-function assertImportedValueSafe(
+export function assertImportedValueSafe(
   value: unknown,
   maxDepth: number,
   currentDepth = 0,

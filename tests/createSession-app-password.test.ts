@@ -1,5 +1,4 @@
-import { describe, it, beforeEach } from './helpers/bdd.ts';
-import { expect } from '@std/expect';
+import { describe, it, beforeEach, expect } from "bun:test";
 import { POST as createSession } from '../src/pages/xrpc/com.atproto.server.createSession.ts';
 import { createAccount } from '../src/db/account.ts';
 import { createAppPasswordRow } from '../src/db/app-password.ts';

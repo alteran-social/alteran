@@ -1,14 +1,15 @@
-// Deno task runner for Quint typechecking, simulation tests, shared-server
+// Task runner for Quint typechecking, simulation tests, shared-server
 // Apalache verification, and negative mutation counterexample proofs.
 
+import { readdir } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   APALACHE_VERSION,
-  QUINT_PACKAGE_SPECIFIER,
   runQuintCommand,
   withApalacheServer,
 } from "./quint-apalache.ts";
 
-export { APALACHE_VERSION, QUINT_PACKAGE_SPECIFIER };
+export { APALACHE_VERSION };
 export const DEFAULT_MAX_STEPS = 10;
 
 export const DEFAULT_MAX_STEPS_BY_SPECIFICATION: Readonly<Record<string, number>> = {
@@ -159,10 +160,10 @@ export function validateMutationResult(
 }
 
 function resolveSpecificationsDirectory(): string {
-  const override = Deno.env.get("QUINT_SPECS_DIR");
+  const override = process.env.QUINT_SPECS_DIR;
   return override && override.trim().length > 0
     ? override.trim()
-    : decodeURIComponent(new URL("../specs/quint", import.meta.url).pathname);
+    : resolve(import.meta.dirname, "..", "specs", "quint");
 }
 
 async function discoverSpecifications(
@@ -170,21 +171,23 @@ async function discoverSpecifications(
   filter?: string,
 ): Promise<readonly DiscoveredSpecification[]> {
   const discovered: DiscoveredSpecification[] = [];
+  let entries;
   try {
-    for await (const entry of Deno.readDir(directoryPath)) {
-      if (!entry.isFile || !entry.name.endsWith(".qnt")) continue;
-      const name = entry.name.slice(0, -".qnt".length);
-      const absolutePath = `${directoryPath}/${entry.name}`;
-      discovered.push({
-        name,
-        fileName: entry.name,
-        absolutePath,
-        metadata: parseQuintPragmas(await Deno.readTextFile(absolutePath), name),
-      });
-    }
+    entries = await readdir(directoryPath, { withFileTypes: true });
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return [];
+    if (isNotFound(error)) return [];
     throw error;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".qnt")) continue;
+    const name = entry.name.slice(0, -".qnt".length);
+    const absolutePath = join(directoryPath, entry.name);
+    discovered.push({
+      name,
+      fileName: entry.name,
+      absolutePath,
+      metadata: parseQuintPragmas(await Bun.file(absolutePath).text(), name),
+    });
   }
 
   discovered.sort((left, right) => left.fileName.localeCompare(right.fileName));
@@ -204,7 +207,7 @@ async function discoverSpecifications(
 }
 
 function resolveTestBackendArguments(): readonly string[] {
-  const configuredBackend = Deno.env.get("QUINT_BACKEND");
+  const configuredBackend = process.env.QUINT_BACKEND;
   if (!configuredBackend) return ["--backend=typescript"];
   if (configuredBackend !== "rust" && configuredBackend !== "typescript") {
     throw new Error(`Invalid QUINT_BACKEND="${configuredBackend}". Expected "rust" or "typescript".`);
@@ -213,12 +216,13 @@ function resolveTestBackendArguments(): readonly string[] {
 }
 
 async function readJsonFileOrNull(path: string): Promise<unknown> {
-  try {
-    return JSON.parse(await Deno.readTextFile(path)) as unknown;
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return null;
-    throw error;
-  }
+  const file = Bun.file(path);
+  if (!(await file.exists())) return null;
+  return JSON.parse(await file.text()) as unknown;
+}
+
+function isNotFound(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
 async function runCheck(specifications: readonly DiscoveredSpecification[]): Promise<number> {
@@ -324,7 +328,7 @@ function isQuintSubcommand(value: string): value is QuintSubcommand {
 async function main(argumentsList: readonly string[]): Promise<number> {
   const [rawSubcommand, filter] = argumentsList;
   if (!rawSubcommand || !isQuintSubcommand(rawSubcommand)) {
-    console.error("Usage: deno run -A scripts/quint.ts <check|test|verify|mutate> [spec-filter]");
+    console.error("Usage: bun scripts/quint.ts <check|test|verify|mutate> [spec-filter]");
     return 2;
   }
   const specifications = await discoverSpecifications(resolveSpecificationsDirectory(), filter);
@@ -340,4 +344,4 @@ async function main(argumentsList: readonly string[]): Promise<number> {
   }
 }
 
-if (import.meta.main) Deno.exit(await main(Deno.args));
+if (import.meta.main) process.exit(await main(process.argv.slice(2)));

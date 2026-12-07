@@ -1,6 +1,12 @@
 // Signal-safe Apalache server lifecycle and tracked Quint subprocess execution.
 
-export const QUINT_PACKAGE_SPECIFIER = "npm:@informalsystems/quint@0.35.0";
+import type { Subprocess } from "bun";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+// Quint is a pinned devDependency; its CLI runs under Node via its shebang.
+export const QUINT_BINARY = resolve(import.meta.dirname, "..", "node_modules", ".bin", "quint");
 export const APALACHE_VERSION = "0.62.4";
 
 export type CommandResult = {
@@ -20,11 +26,6 @@ export type ApalacheServerContext = {
   readonly temporaryDirectory: string;
 };
 
-type TrackedProcess = {
-  readonly child: Deno.ChildProcess;
-  readonly statusPromise: Promise<Deno.CommandStatus>;
-};
-
 const HANDLED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 type HandledSignal = (typeof HANDLED_SIGNALS)[number];
 
@@ -40,54 +41,39 @@ const SERVER_SHUTDOWN_GRACE_MILLISECONDS = 3_000;
 const SIGNAL_SHUTDOWN_GRACE_MILLISECONDS = 500;
 const MAX_CAPTURED_SERVER_LOG_LINES = 80;
 
-const activeProcesses = new Set<TrackedProcess>();
+const activeProcesses = new Set<Subprocess>();
 const activeTemporaryDirectories = new Set<string>();
 
 function buildChildEnvironment(
   overrides?: Readonly<Record<string, string>>,
-): Record<string, string> | undefined {
+): Record<string, string | undefined> | undefined {
   if (overrides === undefined) return undefined;
-  return { ...Deno.env.toObject(), ...overrides };
-}
-
-async function readStreamText(stream: ReadableStream<Uint8Array>): Promise<string> {
-  return await new Response(stream).text();
+  return { ...process.env, ...overrides };
 }
 
 export async function terminateProcess(
-  child: Deno.ChildProcess,
-  statusPromise: Promise<Deno.CommandStatus>,
+  child: Subprocess,
   graceMilliseconds = SERVER_SHUTDOWN_GRACE_MILLISECONDS,
 ): Promise<void> {
-  try {
-    child.kill("SIGTERM");
-  } catch {
-    // Process already exited before SIGTERM.
-    return;
-  }
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
   let timerIdentifier: ReturnType<typeof setTimeout> | undefined;
   const timedOut = await Promise.race([
-    statusPromise.then(() => false),
+    child.exited.then(() => false),
     new Promise<boolean>((resolve) => {
       timerIdentifier = setTimeout(() => resolve(true), graceMilliseconds);
     }),
   ]);
   if (timerIdentifier !== undefined) clearTimeout(timerIdentifier);
   if (timedOut) {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // Process exited before SIGKILL.
-    }
-    await statusPromise.catch(() => undefined);
+    child.kill("SIGKILL");
+    await child.exited;
   }
 }
 
 async function removeDirectoryQuietly(directoryPath: string): Promise<void> {
-  await Deno.remove(directoryPath, { recursive: true }).catch((error) => {
-    if (!(error instanceof Deno.errors.NotFound)) {
-      console.error(`Warning: failed to remove ${directoryPath}:`, error);
-    }
+  await rm(directoryPath, { recursive: true, force: true }).catch((error: unknown) => {
+    console.error(`Warning: failed to remove ${directoryPath}:`, error);
   });
 }
 
@@ -96,51 +82,38 @@ export async function runQuintCommand(
   options?: RunQuintOptions,
 ): Promise<CommandResult> {
   const captureOutput = options?.captureOutput ?? false;
-  // --no-config --no-lock keeps Quint out of Alteran's deno.lock, node_modules, and Worker bundle.
-  const child = new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", "-q", "--no-config", "--no-lock", QUINT_PACKAGE_SPECIFIER, ...quintSubcommandArguments],
+  const child = Bun.spawn([QUINT_BINARY, ...quintSubcommandArguments], {
     cwd: options?.workingDirectory,
     env: buildChildEnvironment(options?.environmentOverrides),
-    stdin: "null",
-    stdout: captureOutput ? "piped" : "inherit",
-    stderr: captureOutput ? "piped" : "inherit",
-  }).spawn();
-  const statusPromise = child.status;
-  const tracked: TrackedProcess = { child, statusPromise };
-  activeProcesses.add(tracked);
+    stdin: "ignore",
+    stdout: captureOutput ? "pipe" : "inherit",
+    stderr: captureOutput ? "pipe" : "inherit",
+  });
+  activeProcesses.add(child);
 
   try {
-    const stdoutPromise = captureOutput ? readStreamText(child.stdout) : Promise.resolve("");
-    const stderrPromise = captureOutput ? readStreamText(child.stderr) : Promise.resolve("");
-    const [status, stdout, stderr] = await Promise.all([statusPromise, stdoutPromise, stderrPromise]);
-    return { exitCode: status.code, stdout, stderr };
+    const stdoutPromise = child.stdout instanceof ReadableStream ? new Response(child.stdout).text() : Promise.resolve("");
+    const stderrPromise = child.stderr instanceof ReadableStream ? new Response(child.stderr).text() : Promise.resolve("");
+    const [exitCode, stdout, stderr] = await Promise.all([child.exited, stdoutPromise, stderrPromise]);
+    return { exitCode, stdout, stderr };
   } finally {
-    activeProcesses.delete(tracked);
+    activeProcesses.delete(child);
   }
 }
 
 export function allocateEphemeralPort(): number {
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const address = listener.addr;
-  listener.close();
-  if (address.transport !== "tcp") {
-    throw new Error("Expected TCP listener for ephemeral Apalache port");
-  }
-  return address.port;
+  const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  const port = listener.port;
+  listener.stop(true);
+  return port;
 }
 
 async function fileExists(path: string): Promise<boolean> {
-  try {
-    await Deno.stat(path);
-    return true;
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
-    throw error;
-  }
+  return await Bun.file(path).exists();
 }
 
 async function ensureApalacheBinary(temporaryDirectory: string): Promise<string> {
-  const homeDirectory = Deno.env.get("HOME");
+  const homeDirectory = process.env.HOME;
   if (!homeDirectory) {
     throw new Error("HOME environment variable is required to locate ~/.quint Apalache cache");
   }
@@ -150,7 +123,7 @@ async function ensureApalacheBinary(temporaryDirectory: string): Promise<string>
   // Allocate a dedicated bootstrap port so TIME_WAIT never collides with the shared server bind.
   const bootstrapPort = allocateEphemeralPort();
   const bootstrapSpecificationPath = `${temporaryDirectory}/apalache_bootstrap.qnt`;
-  await Deno.writeTextFile(
+  await Bun.write(
     bootstrapSpecificationPath,
     "module apalache_bootstrap {\n  var state: int\n  action init = { state' = 0 }\n  action step = { state' = state }\n  invariant invReady = state == 0\n}\n",
   );
@@ -178,7 +151,9 @@ async function drainStreamToRingBuffer(
   stream: ReadableStream<Uint8Array>,
   targetLines: string[],
 ): Promise<void> {
-  const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+  // TextDecoderStream is typed against BufferSource; the child pipe yields Uint8Array.
+  const decoder = new TextDecoderStream() as unknown as ReadableWritablePair<string, Uint8Array>;
+  const reader = stream.pipeThrough(decoder).getReader();
   let remainder = "";
   try {
     while (true) {
@@ -201,22 +176,19 @@ async function drainStreamToRingBuffer(
 
 async function waitForServerPort(
   port: number,
-  childStatusPromise: Promise<Deno.CommandStatus>,
+  child: Subprocess,
   logLines: readonly string[],
 ): Promise<void> {
-  const exitTracker: { status: Deno.CommandStatus | null } = { status: null };
-  void childStatusPromise.then((status) => { exitTracker.status = status; });
-
   const deadline = Date.now() + SERVER_STARTUP_TIMEOUT_MILLISECONDS;
   while (Date.now() < deadline) {
-    if (exitTracker.status !== null) {
+    if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(
-        `Apalache server exited before becoming ready (code=${exitTracker.status.code}):\n${logLines.join("\n")}`,
+        `Apalache server exited before becoming ready (code=${child.exitCode ?? child.signalCode}):\n${logLines.join("\n")}`,
       );
     }
     try {
-      const connection = await Deno.connect({ hostname: "127.0.0.1", port });
-      connection.close();
+      const connection = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+      connection.end();
       return;
     } catch {
       // Server socket is not listening yet; poll until ready or deadline expires.
@@ -232,7 +204,7 @@ function registerSignalCleanup(): () => void {
 
   const uninstall = (): void => {
     for (const entry of listeners) {
-      Deno.removeSignalListener(entry.signal, entry.handler);
+      process.off(entry.signal, entry.handler);
     }
     listeners.length = 0;
   };
@@ -246,17 +218,15 @@ function registerSignalCleanup(): () => void {
       const snapshotDirectories = Array.from(activeTemporaryDirectories);
       void (async () => {
         await Promise.allSettled(
-          snapshotProcesses.map((entry) =>
-            terminateProcess(entry.child, entry.statusPromise, SIGNAL_SHUTDOWN_GRACE_MILLISECONDS)
-          ),
+          snapshotProcesses.map((child) => terminateProcess(child, SIGNAL_SHUTDOWN_GRACE_MILLISECONDS)),
         );
         await Promise.allSettled(
           snapshotDirectories.map((directoryPath) => removeDirectoryQuietly(directoryPath)),
         );
-        Deno.exit(SIGNAL_EXIT_CODES[signal]);
+        process.exit(SIGNAL_EXIT_CODES[signal]);
       })();
     };
-    Deno.addSignalListener(signal, handler);
+    process.on(signal, handler);
     listeners.push({ signal, handler });
   }
 
@@ -266,39 +236,36 @@ function registerSignalCleanup(): () => void {
 export async function withApalacheServer<T>(
   callback: (context: ApalacheServerContext) => Promise<T>,
 ): Promise<T> {
-  const temporaryDirectory = await Deno.makeTempDir({ prefix: "alteran-apalache-" });
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "alteran-apalache-"));
   activeTemporaryDirectories.add(temporaryDirectory);
   const uninstallSignalCleanup = registerSignalCleanup();
-  let trackedServer: TrackedProcess | null = null;
+  let server: Subprocess<"ignore", "pipe", "pipe"> | null = null;
   let drainPromises: Promise<void>[] = [];
 
   try {
     const binaryPath = await ensureApalacheBinary(temporaryDirectory);
     const port = allocateEphemeralPort();
     // Override TMPDIR so apalache-mc's `mktemp -d -t SANY*` stays inside temporaryDirectory.
-    const serverChild = new Deno.Command(binaryPath, {
-      args: ["server", `--port=${port}`],
+    server = Bun.spawn([binaryPath, "server", `--port=${port}`], {
       cwd: temporaryDirectory,
       env: buildChildEnvironment({ TMPDIR: temporaryDirectory }),
-      stdin: "null",
-      stdout: "piped",
-      stderr: "piped",
-    }).spawn();
-    const statusPromise = serverChild.status;
-    trackedServer = { child: serverChild, statusPromise };
-    activeProcesses.add(trackedServer);
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    activeProcesses.add(server);
 
     const logLines: string[] = [];
     drainPromises = [
-      drainStreamToRingBuffer(serverChild.stdout, logLines),
-      drainStreamToRingBuffer(serverChild.stderr, logLines),
+      drainStreamToRingBuffer(server.stdout, logLines),
+      drainStreamToRingBuffer(server.stderr, logLines),
     ];
-    await waitForServerPort(port, statusPromise, logLines);
+    await waitForServerPort(port, server, logLines);
     return await callback({ endpoint: `localhost:${port}`, temporaryDirectory });
   } finally {
-    if (trackedServer !== null) {
-      await terminateProcess(trackedServer.child, trackedServer.statusPromise);
-      activeProcesses.delete(trackedServer);
+    if (server !== null) {
+      await terminateProcess(server);
+      activeProcesses.delete(server);
     }
     await Promise.allSettled(drainPromises);
     await removeDirectoryQuietly(temporaryDirectory);

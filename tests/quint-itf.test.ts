@@ -1,5 +1,8 @@
-import { beforeAll, describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { beforeAll, describe, it, expect } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Env } from "../src/env";
 import { setAccountState } from "../src/db/dal";
 import {
@@ -156,7 +159,7 @@ describe("quint-itf decoder", () => {
   });
 
   it("generates witness and deterministic random MBT traces from a Quint specification", async () => {
-    const temporaryDirectory = await Deno.makeTempDir({ prefix: "alteran-quint-itf-test-" });
+    const temporaryDirectory = await mkdtemp(join(tmpdir(), "alteran-quint-itf-test-"));
     const specificationPath = `${temporaryDirectory}/mini_smoke.qnt`;
     const specificationSource = [
       "module mini_smoke {",
@@ -193,7 +196,7 @@ describe("quint-itf decoder", () => {
     ].join("\n");
 
     try {
-      await Deno.writeTextFile(specificationPath, specificationSource);
+      await Bun.write(specificationPath, specificationSource);
 
       const witnessTraces = await generateWitnessItfTraces(specificationPath, {
         match: "^witness_",
@@ -221,7 +224,7 @@ describe("quint-itf decoder", () => {
       expect(randomTraces[0].trace.states[1].actionTaken).toBe("increment");
       expect(randomTraces[0].trace.states[1].nondetPicks.actor).toBeDefined();
     } finally {
-      await Deno.remove(temporaryDirectory, { recursive: true });
+      await rm(temporaryDirectory, { recursive: true });
     }
   });
 });
@@ -299,28 +302,21 @@ describe("scripts/quint pragma parser and mutation validator", () => {
     await withApalacheServer(async ({ endpoint, temporaryDirectory }) => {
       observedEndpoint = endpoint;
       observedTemporaryDirectory = temporaryDirectory;
-      const entries: string[] = [];
-      for await (const entry of Deno.readDir(temporaryDirectory)) entries.push(entry.name);
+      const entries = await readdir(temporaryDirectory);
       expect(entries.some((name) => name.startsWith("SANY"))).toBe(true);
     });
     expect(observedEndpoint.startsWith("localhost:")).toBe(true);
     const port = Number(observedEndpoint.slice("localhost:".length));
     let reachableAfterExit = false;
     try {
-      const connection = await Deno.connect({ hostname: "127.0.0.1", port });
-      connection.close();
+      const connection = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+      connection.end();
       reachableAfterExit = true;
     } catch {
       // Expected: server socket closed when withApalacheServer exited.
     }
     expect(reachableAfterExit).toBe(false);
-    let directoryExistsAfterExit = true;
-    try {
-      await Deno.stat(observedTemporaryDirectory);
-    } catch (error) {
-      if (error instanceof Deno.errors.NotFound) directoryExistsAfterExit = false;
-    }
-    expect(directoryExistsAfterExit).toBe(false);
+    expect(existsSync(observedTemporaryDirectory)).toBe(false);
   });
 });
 

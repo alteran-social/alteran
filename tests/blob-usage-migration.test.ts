@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import type { D1Database } from '@cloudflare/workers-types';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';

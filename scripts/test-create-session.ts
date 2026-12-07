@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run -A
+#!/usr/bin/env bun
 export {};
 /**
  * Test com.atproto.server.createSession against your PDS.

@@ -25,12 +25,34 @@
   "publishConfig": {
     "access": "public"
   },
-  "scripts": {},
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "deploy": "bun run build && wrangler deploy --env production",
+    "test": "bun test --isolate --no-env-file --timeout 120000",
+    "test:oauth": "bun test --isolate --no-env-file --timeout 120000 tests/oauth- tests/resource-auth",
+    "check": "astro sync && tsc --noEmit -p tsconfig.check.json",
+    "db:generate": "drizzle-kit generate",
+    "db:apply": "wrangler d1 migrations apply alteran",
+    "db:apply:local": "wrangler d1 migrations apply alteran --local",
+    "db:reset:local": "rm -rf .wrangler/state migrations && bun run db:generate && bun run db:apply:local",
+    "secrets:setup": "bun scripts/setup-secrets.ts",
+    "relay:request-crawl": "bun scripts/request-crawl.ts",
+    "pds:test-create-session": "bun scripts/test-create-session.ts",
+    "quint:check": "bun scripts/quint.ts check",
+    "quint:test": "bun scripts/quint.ts test",
+    "quint:verify": "bun scripts/quint.ts verify",
+    "quint:mutate": "bun scripts/quint.ts mutate"
+  },
   "devDependencies": {
     "@astrojs/cloudflare": "^13.5.1",
     "@cloudflare/vite-plugin": "^1.37.0",
+    "@informalsystems/quint": "0.35.0",
+    "@types/bun": "^1.4.4",
     "drizzle-kit": "^0.31.10",
     "miniflare": "^3.20250718.3",
+    "typescript": "^5.9.3",
     "vite": "^6.4.2",
     "wrangler": "^4.91.0"
   },
@@ -69,5 +91,6 @@
     "url": "https://github.com/alteran-social/alteran/issues"
   },
   "homepage": "https://github.com/alteran-social/alteran#readme",
-  "license": "MIT"
+  "license": "MIT",
+  "packageManager": "bun@1.4.4"
 }

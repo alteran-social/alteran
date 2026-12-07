@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run -A
+#!/usr/bin/env bun
 /**
  * Diagnose drift between the MST and the `record` table for a single collection
  * (default: app.bsky.graph.follow).
@@ -11,7 +11,7 @@
  * keys are absent from the MST.
  *
  * Run with prod creds loaded:
- *   cuenv -e production exec deno run -A scripts/diagnose-follow-drift.ts
+ *   cuenv -e production exec bun scripts/diagnose-follow-drift.ts
  *
  * Flags:
  *   --collection <nsid>   Default: app.bsky.graph.follow. Use "*" for all.
@@ -34,7 +34,7 @@ type Args = {
 };
 
 function parseArgs(): Args {
-  const args = Deno.args;
+  const args = process.argv.slice(2);
   const get = (name: string): string | undefined => {
     const index = args.findIndex((a) => a === name || a.startsWith(`${name}=`));
     if (index === -1) return undefined;
@@ -54,11 +54,13 @@ function parseArgs(): Args {
 type D1Row = Record<string, unknown>;
 
 async function d1Query(binding: string, remote: boolean, sql: string): Promise<D1Row[]> {
-  const command = new Deno.Command('deno', {
-    args: [
-      'run',
-      '-A',
-      'npm:wrangler@4.91.0',
+  // These scripts run from the deploying site's directory, so wrangler is
+  // pinned here rather than resolved from that project's node_modules.
+  const wrangler = Bun.spawn(
+    [
+      process.execPath,
+      'x',
+      'wrangler@4.91.0',
       'd1',
       'execute',
       binding,
@@ -67,16 +69,15 @@ async function d1Query(binding: string, remote: boolean, sql: string): Promise<D
       '--command',
       sql,
     ],
-    stdout: 'piped',
-    stderr: 'piped',
-  });
-  const result = await command.output();
-  const stdout = new TextDecoder().decode(result.stdout);
-  if (!result.success) {
-    const stderr = new TextDecoder().decode(result.stderr);
-    throw new Error(
-      `wrangler d1 execute failed (exit ${result.code}). stderr:\n${stderr}\nstdout:\n${stdout}`,
-    );
+    { stdout: 'pipe', stderr: 'pipe' },
+  );
+  const [exitCode, stdout, stderr] = await Promise.all([
+    wrangler.exited,
+    new Response(wrangler.stdout).text(),
+    new Response(wrangler.stderr).text(),
+  ]);
+  if (exitCode !== 0) {
+    throw new Error(`wrangler d1 execute failed (exit ${exitCode}). stderr:\n${stderr}\nstdout:\n${stdout}`);
   }
   const parsed = JSON.parse(stdout);
   const entry = Array.isArray(parsed) ? parsed[0] : parsed;
@@ -230,7 +231,7 @@ async function main() {
     );
     if (rows.length === 0) {
       console.error('[ERROR] repo_root is empty. Pass --did <did> to override.');
-      Deno.exit(2);
+      process.exit(2);
     }
     did = String(rows[0].did);
   }
@@ -243,7 +244,7 @@ async function main() {
   );
   if (rootRows.length === 0) {
     console.error(`[ERROR] No repo_root row for DID ${did}`);
-    Deno.exit(2);
+    process.exit(2);
   }
   const commitCidStr = String(rootRows[0].commitCid);
   const rev = String(rootRows[0].rev);
@@ -276,7 +277,7 @@ async function main() {
     console.error(
       `[ERROR] Could not resolve MST root: commit ${commitCidStr} not found in commit_log or blockstore.`,
     );
-    Deno.exit(3);
+    process.exit(3);
   }
   console.log(`[INFO] MST root: ${mstRoot.toString()}`);
   console.log('[INFO] Walking MST...');
@@ -358,13 +359,13 @@ async function main() {
     console.log('[OK] No drift detected. The MST and record table agree.');
   } else {
     console.log(`[DRIFT] ${drifted} inconsistencies found.`);
-    Deno.exit(1);
+    process.exit(1);
   }
 }
 
 if (import.meta.main) {
   main().catch((error) => {
     console.error('[FATAL]', error);
-    Deno.exit(1);
+    process.exit(1);
   });
 }

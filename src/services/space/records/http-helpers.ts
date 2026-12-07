@@ -315,66 +315,51 @@ export function spaceJsonResponse(
   });
 }
 
-export async function buildAbortableR2ResponseBody(
-  object: {
-    readonly body: unknown;
-    arrayBuffer(): Promise<ArrayBuffer>;
-  },
+export function buildAbortableR2ResponseBody(
+  source: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-): Promise<BodyInit> {
+): ReadableStream<Uint8Array> {
   signal.throwIfAborted();
-  try {
-    const source = object.body as ReadableStream<Uint8Array>;
-    const reader = source.getReader();
-    return new ReadableStream<Uint8Array>({
-      start(controller) {
-        if (signal.aborted) {
-          controller.error(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  const reader = source.getReader();
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (signal.aborted) {
+        controller.error(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        void reader.cancel().catch(() => {
+          // Ignore cancel failures during abort cleanup.
+        });
+        return;
+      }
+      signal.addEventListener(
+        'abort',
+        () => {
+          try {
+            controller.error(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+          } catch {
+            // Controller may already be closed.
+          }
           void reader.cancel().catch(() => {
             // Ignore cancel failures during abort cleanup.
           });
+        },
+        { once: true },
+      );
+    },
+    async pull(controller) {
+      try {
+        signal.throwIfAborted();
+        const step = await reader.read();
+        if (step.done) {
+          controller.close();
           return;
         }
-        signal.addEventListener(
-          'abort',
-          () => {
-            try {
-              controller.error(signal.reason ?? new DOMException('Aborted', 'AbortError'));
-            } catch {
-              // Controller may already be closed.
-            }
-            void reader.cancel().catch(() => {
-              // Ignore cancel failures during abort cleanup.
-            });
-          },
-          { once: true },
-        );
-      },
-      async pull(controller) {
-        try {
-          signal.throwIfAborted();
-          const step = await reader.read();
-          if (step.done) {
-            controller.close();
-            return;
-          }
-          controller.enqueue(new Uint8Array(step.value));
-        } catch (error) {
-          controller.error(error);
-        }
-      },
-      cancel(reason) {
-        return reader.cancel(reason);
-      },
-    });
-  } catch (error) {
-    // Miniflare exposes R2 bodies via a workerd object that cannot be cloned
-    // across the worker boundary; fall back to a buffered read in local tests.
-    if (error instanceof Error && error.message.includes('can not be cloned')) {
-      const arrayBuffer = await object.arrayBuffer();
-      signal.throwIfAborted();
-      return arrayBuffer;
-    }
-    throw error;
-  }
+        controller.enqueue(step.value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
 }

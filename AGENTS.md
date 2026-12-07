@@ -75,16 +75,19 @@ type Role = (typeof Role)[keyof typeof Role];
 
 ---
 
-## Deno
+## Bun
 
-**Use Deno's native test runner with the std BDD helpers.** `import { describe, it } from "@std/testing/bdd"` and `import { expect } from "@std/expect"`. **Why:** matches the rest of the toolchain and avoids pulling in a third-party runner.
+**Use Bun's test runner.** `import { describe, it, expect } from "bun:test"`. **Why:** one tool for runtime, packages, scripts and tests.
 
-**`deno task <name>` and `dx npm:<tool>`.
-** Never `npm`, `npx`, `pnpm`, `yarn`, `bun`, or bare `tsc`.
+**Run tests through `bun run test [filter...]`, never bare `bun test`.** The script adds `--isolate` (each file gets a fresh global, and `tests/setup.ts` disposes that file's Miniflare/workerd instances), `--timeout 120000` (Bun's default is 5 s) and `--no-env-file` (Bun would otherwise load `.env` into tests). `bunfig.toml` scopes discovery to `tests/`. **Why:** without these, workerd processes pile up until the suite runs out of memory.
 
-**Prefer Deno's built-in APIs in scripts where the Workers runtime allows.** `Deno.stdin`, `Deno.stdout`, `Deno.env`, `Deno.args`, `Deno.exit` for local scripts; obviously not inside the Worker bundle. **Why:** fewer dependencies, no Node-compat shim surprises.
+**`bun run <script>` and `bunx <tool>`.** Never `npm`, `npx`, `pnpm`, `yarn`, `deno`, or bare `tsc`. **Why:** one package manager, one lockfile.
 
-**Commit `deno.lock`. Never hand-edit it.** **Why:** it's the reproducible-build contract. `nodeModulesDir: "auto"` in `deno.json` keeps `node_modules` populated for Astro/Wrangler/Drizzle, which still need it.
+**Prefer Bun's built-in APIs in scripts where the Workers runtime allows.** `Bun.file`, `Bun.write`, `Bun.spawn`, `process.env`, `process.argv`, `process.exit` for local scripts; obviously not inside the Worker bundle. **Why:** fewer dependencies, no shim surprises.
+
+**Commit `bun.lock`. Never hand-edit it.** **Why:** it's the reproducible-build contract. The Bun version is pinned by `packageManager` in `package.json`.
+
+**Tests run on Bun (JavaScriptCore), production runs on workerd (V8).** Bun is more lenient than workerd in places, for example it lets code mutate the headers of a `fetch()` or `Response.redirect()` response. **Why:** a passing test is not proof of workerd behaviour for web-API edge cases; check those against `wrangler dev`.
 
 ---
 
@@ -122,7 +125,7 @@ type Role = (typeof Role)[keyof typeof Role];
 
 ## Testing
 
-**`deno task test` runs everything.** Tests live in `tests/*.test.ts`. **Why:** one command, predictable layout.
+**`bun run test` runs everything.** Tests live in `tests/*.test.ts`. **Why:** one command, predictable layout.
 
 **One behavior per `it()`.** Describe-block names match the module under test. **Why:** when a test fails, you should know what regressed from the failure name alone.
 
@@ -141,7 +144,8 @@ A single-user ATProto Personal Data Server on Cloudflare Workers, packaged as an
 ### Stack
 
 - **TypeScript 5** (strict)
-- **Deno** as the task runner, package manager, and test runner (npm packages resolved via `nodeModulesDir`)
+- **Bun** as the package manager, script runner, and test runner
+- **Node.js 22.12+** on `PATH`: Astro, Wrangler and Quint run under Node through their `#!/usr/bin/env node` shebangs, which `bun run` honours
 - **Astro 5** with `@astrojs/cloudflare`
 - **Hono 4** for XRPC routing
 - **Drizzle ORM** over **Cloudflare D1**
@@ -156,25 +160,24 @@ A single-user ATProto Personal Data Server on Cloudflare Workers, packaged as an
 - `src/db/` — Drizzle schema and generated migrations.
 - `src/worker/` — Worker entry runtime and the `Sequencer` Durable Object.
 - `src/middleware.ts` — CORS and request logging.
-- `tests/` — `@std/testing/bdd` files.
-- `scripts/` — One-off operational scripts (run with `deno run -A scripts/<name>.ts`).
-- `iac/` — Alchemy infrastructure-as-code.
+- `tests/` — `bun:test` files.
+- `scripts/` — One-off operational scripts (run with `bun scripts/<name>.ts`).
 
 ### Commands
 
 | Task | Command |
 |---|---|
-| Dev server | `deno task dev` |
-| Build | `deno task build` |
-| Deploy (build + wrangler) | `deno task deploy` |
-| Generate migrations | `deno task db:generate` |
-| Apply migrations locally | `deno task db:apply:local` |
-| Apply migrations to prod D1 | `deno task db:apply` |
-| Reset local DB and migrations | `deno task db:reset:local` |
-| Set up secrets | `deno task secrets:setup` |
-| IaC plan / deploy / destroy | `deno task iac:plan` / `deno task iac:deploy` / `deno task iac:destroy` |
-| Tests | `deno task test` |
-| Integration tests | `RUN_APP_TESTS=true deno task test` |
+| Dev server | `bun run dev` |
+| Build | `bun run build` |
+| Deploy (build + wrangler) | `bun run deploy` |
+| Generate migrations | `bun run db:generate` |
+| Apply migrations locally | `bun run db:apply:local` |
+| Apply migrations to prod D1 | `bun run db:apply` |
+| Reset local DB and migrations | `bun run db:reset:local` |
+| Set up secrets | `bun run secrets:setup` |
+| Tests | `bun run test` |
+| Typecheck | `bun run check` |
+| Integration tests | `RUN_APP_TESTS=true bun run test` |
 
 ### Conventions
 
@@ -187,7 +190,7 @@ A single-user ATProto Personal Data Server on Cloudflare Workers, packaged as an
 
 **Adding a table:**
 1. Edit `src/db/schema.ts` (add the table, indexes, and any relations).
-2. `deno task db:generate` — Drizzle writes a new file under `migrations/`.
+2. `bun run db:generate` — Drizzle writes a new file under `migrations/`.
 3. Commit the generated migration alongside the schema change. Do not edit generated migrations after they've been applied to any environment.
 
 **Adding a service:**

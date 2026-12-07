@@ -1,7 +1,11 @@
 // Strictly typed Informal Trace Format (ITF) decoder and two-tier Quint
-// trace generators for deterministic Deno Model-Based Testing (MBT).
+// trace generators for deterministic Model-Based Testing (MBT).
 
-const QUINT_PACKAGE_SPECIFIER = "npm:@informalsystems/quint@0.35.0";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { QUINT_BINARY } from "../../scripts/quint-apalache";
+
 const WITNESS_FILENAME_PATTERN = /^w_(.+)_(\d+)\.itf\.json$/;
 const RANDOM_FILENAME_PATTERN = /^r_(\d+)\.itf\.json$/;
 const POSITIVE_INTEGER_PATTERN = /^[1-9][0-9]*$/;
@@ -311,7 +315,7 @@ export function decodeStepLog(stateOrValue: ItfState | ItfValue): StepLog {
 
 function resolveExecutionBackend(explicitBackend?: QuintExecutionBackend): QuintExecutionBackend {
   if (explicitBackend !== undefined) return explicitBackend;
-  const configured = Deno.env.get("QUINT_BACKEND");
+  const configured = process.env.QUINT_BACKEND;
   if (!configured) return "typescript";
   if (configured !== "rust" && configured !== "typescript") {
     throw new Error(`Invalid QUINT_BACKEND="${configured}". Expected "rust" or "typescript".`);
@@ -320,7 +324,7 @@ function resolveExecutionBackend(explicitBackend?: QuintExecutionBackend): Quint
 }
 
 function resolveTraceCount(explicitCount?: number): number {
-  const configured = Deno.env.get("QUINT_MBT_TRACES");
+  const configured = process.env.QUINT_MBT_TRACES;
   if (configured) {
     if (!POSITIVE_INTEGER_PATTERN.test(configured)) {
       throw new Error(`Invalid QUINT_MBT_TRACES="${configured}". Expected a positive integer.`);
@@ -331,17 +335,20 @@ function resolveTraceCount(explicitCount?: number): number {
 }
 
 async function runQuintTraceCommand(argumentsList: readonly string[]): Promise<void> {
-  const output = await new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", "-q", "--no-config", "--no-lock", QUINT_PACKAGE_SPECIFIER, ...argumentsList],
-    stdin: "null",
-    stdout: "piped",
-    stderr: "piped",
-  }).output();
-  if (output.code !== 0) {
-    const decoder = new TextDecoder();
+  const quint = Bun.spawn([QUINT_BINARY, ...argumentsList], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [exitCode, stdout, stderr] = await Promise.all([
+    quint.exited,
+    new Response(quint.stdout).text(),
+    new Response(quint.stderr).text(),
+  ]);
+  if (exitCode !== 0) {
     throw new Error(
-      `Quint exited with code ${output.code} for [${argumentsList.join(" ")}]:\n${
-        decoder.decode(output.stderr).trim() || decoder.decode(output.stdout).trim()
+      `Quint exited with code ${exitCode} for [${argumentsList.join(" ")}]:\n${
+        stderr.trim() || stdout.trim()
       }`,
     );
   }
@@ -354,7 +361,7 @@ export async function generateWitnessItfTraces(
   const match = options.match ?? "^witness_";
   const seed = options.seed ?? "0x1";
   const backend = resolveExecutionBackend(options.backend);
-  const temporaryDirectory = await Deno.makeTempDir({ prefix: "alteran-quint-witness-" });
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "alteran-quint-witness-"));
 
   try {
     const argumentsList: string[] = [
@@ -370,11 +377,11 @@ export async function generateWitnessItfTraces(
     await runQuintTraceCommand(argumentsList);
 
     const parsedTraces: NamedItfTrace[] = [];
-    for await (const entry of Deno.readDir(temporaryDirectory)) {
-      if (!entry.isFile) continue;
+    for (const entry of await readdir(temporaryDirectory, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
       const matchResult = WITNESS_FILENAME_PATTERN.exec(entry.name);
       if (matchResult === null) continue;
-      const text = await Deno.readTextFile(`${temporaryDirectory}/${entry.name}`);
+      const text = await Bun.file(join(temporaryDirectory, entry.name)).text();
       parsedTraces.push({
         name: matchResult[1],
         sequence: Number(matchResult[2]),
@@ -391,7 +398,7 @@ export async function generateWitnessItfTraces(
     }
     return parsedTraces;
   } finally {
-    await Deno.remove(temporaryDirectory, { recursive: true }).catch(() => {
+    await rm(temporaryDirectory, { recursive: true }).catch(() => {
       // Ignore cleanup errors on already-removed temporary directory.
     });
   }
@@ -408,7 +415,7 @@ export async function generateRandomMbtTraces(
   const maxSamples = Math.max(options.maxSamples ?? 25, traceCount);
   const maxSteps = options.maxSteps ?? 15;
   const backend = resolveExecutionBackend(options.backend);
-  const temporaryDirectory = await Deno.makeTempDir({ prefix: "alteran-quint-mbt-" });
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "alteran-quint-mbt-"));
 
   try {
     const argumentsList: string[] = [
@@ -431,12 +438,12 @@ export async function generateRandomMbtTraces(
     await runQuintTraceCommand(argumentsList);
 
     const parsedTraces: NamedItfTrace[] = [];
-    for await (const entry of Deno.readDir(temporaryDirectory)) {
-      if (!entry.isFile) continue;
+    for (const entry of await readdir(temporaryDirectory, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
       const matchResult = RANDOM_FILENAME_PATTERN.exec(entry.name);
       if (matchResult === null) continue;
       const sequence = Number(matchResult[1]);
-      const text = await Deno.readTextFile(`${temporaryDirectory}/${entry.name}`);
+      const text = await Bun.file(join(temporaryDirectory, entry.name)).text();
       parsedTraces.push({
         name: `random_${sequence}`,
         sequence,
@@ -450,7 +457,7 @@ export async function generateRandomMbtTraces(
     }
     return parsedTraces;
   } finally {
-    await Deno.remove(temporaryDirectory, { recursive: true }).catch(() => {
+    await rm(temporaryDirectory, { recursive: true }).catch(() => {
       // Ignore cleanup errors on already-removed temporary directory.
     });
   }

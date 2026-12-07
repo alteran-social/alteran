@@ -1,4 +1,4 @@
-import { type ChildProcess, fork } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import getPort from 'get-port';
@@ -56,18 +56,18 @@ function installTemporaryDevVars(
 }
 
 async function applyLocalD1Migrations(): Promise<void> {
-  const command = new Deno.Command(Deno.execPath(), {
-    args: ['task', 'db:apply:local'],
+  const migration = Bun.spawn([process.execPath, 'run', 'db:apply:local'], {
     cwd: process.cwd(),
-    stdout: 'piped',
-    stderr: 'piped',
+    stdout: 'pipe',
+    stderr: 'pipe',
   });
-  const output = await command.output();
-  if (!output.success) {
-    const decoder = new TextDecoder();
-    throw new Error(
-      `Local D1 migration failed (code=${output.code}): ${decoder.decode(output.stdout)} ${decoder.decode(output.stderr)}`,
-    );
+  const [exitCode, stdout, stderr] = await Promise.all([
+    migration.exited,
+    new Response(migration.stdout).text(),
+    new Response(migration.stderr).text(),
+  ]);
+  if (exitCode !== 0) {
+    throw new Error(`Local D1 migration failed (code=${exitCode}): ${stdout} ${stderr}`);
   }
 }
 
@@ -98,11 +98,13 @@ export async function startAstroDev(
     ...(options.devVars ?? {}),
   };
 
-  const childProcess = fork(
-    ASTRO_CLI_ENTRYPOINT,
-    ['dev', '--port', String(port)],
+  // Astro runs under Node, as `bun run dev` does via its shebang: under Bun,
+  // @cloudflare/vite-plugin's port probe throws on hosts without IPv6.
+  const childProcess = spawn(
+    'node',
+    [ASTRO_CLI_ENTRYPOINT, 'dev', '--port', String(port)],
     {
-      silent: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
       env: childEnvironment,
     },
   );
@@ -122,6 +124,11 @@ export async function startAstroDev(
   });
   childProcess.stderr?.on('data', (data: Buffer) => {
     stderr.push(data.toString());
+  });
+
+  let spawnError: Error | null = null;
+  childProcess.once('error', (error) => {
+    spawnError = error;
   });
 
   let exited = false;
@@ -151,6 +158,9 @@ export async function startAstroDev(
   const startedAt = Date.now();
   const deadline = startedAt + readyTimeoutMs;
   while (Date.now() < deadline) {
+    if (spawnError !== null) {
+      throw fail(`spawn:${(spawnError as Error).message}`);
+    }
     if (exited) {
       throw fail(`exit:${exitCode ?? exitSignal ?? 'unknown'}`);
     }

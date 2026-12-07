@@ -1,8 +1,7 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
+import { readdir, stat } from "node:fs/promises";
 
 const publishedTypeScriptRoots = [
-  "mod.ts",
   "index.d.ts",
   "src",
   "types",
@@ -27,15 +26,14 @@ const packagedWellKnownRoutes = [
   "src/pages/well-known/oauth-protected-resource.ts",
 ] as const;
 
-type DenoPublishConfig = {
-  readonly publish: {
-    readonly include: readonly string[];
-  };
-};
-
 type NpmPackageConfig = {
   readonly files: readonly string[];
+  readonly exports: Readonly<Record<string, Readonly<Record<string, string>>>>;
 };
+
+// Runtime-specific specifiers (Deno's npm:/jsr:) break consumers that
+// resolve the published sources with Node, Bun, Vite or workerd.
+const runtimeSpecificSpecifier = /["'](?:npm|jsr):/;
 
 function isPortableTypeScriptPath(path: string): boolean {
   return portableTypeScriptExtensions.some((extension) =>
@@ -46,17 +44,24 @@ function isPortableTypeScriptPath(path: string): boolean {
 async function collectPublishedTypeScriptFiles(
   path: string,
 ): Promise<readonly string[]> {
-  const stat = await Deno.stat(path);
-  if (!stat.isDirectory) {
+  if (!(await stat(path)).isDirectory()) {
     return isPortableTypeScriptPath(path) ? [path] : [];
   }
 
   const files: string[] = [];
-  for await (const entry of Deno.readDir(path)) {
-    const childPath = `${path}/${entry.name}`;
-    files.push(...await collectPublishedTypeScriptFiles(childPath));
+  for (const entry of await readdir(path)) {
+    files.push(...await collectPublishedTypeScriptFiles(`${path}/${entry}`));
   }
   return files;
+}
+
+async function readPackageConfig(): Promise<NpmPackageConfig> {
+  return (await Bun.file("package.json").json()) as NpmPackageConfig;
+}
+
+function isCoveredByFiles(path: string, files: readonly string[]): boolean {
+  const normalized = path.replace(/^\.\//, "");
+  return files.some((entry) => normalized === entry || normalized.startsWith(`${entry}/`));
 }
 
 describe("published TypeScript package surface", () => {
@@ -69,31 +74,35 @@ describe("published TypeScript package surface", () => {
       )
     ).flat().sort();
 
-    const filesWithDenoOnlySpecifiers: string[] = [];
+    const filesWithRuntimeSpecificSpecifiers: string[] = [];
     for (const file of files) {
-      const source = await Deno.readTextFile(file);
-      if (source.includes("npm:")) {
-        filesWithDenoOnlySpecifiers.push(file);
+      if (runtimeSpecificSpecifier.test(await Bun.file(file).text())) {
+        filesWithRuntimeSpecificSpecifiers.push(file);
       }
     }
 
-    expect(filesWithDenoOnlySpecifiers).toEqual([]);
+    expect(filesWithRuntimeSpecificSpecifiers).toEqual([]);
+  });
+
+  it("ships every package export target", async () => {
+    const packageConfig = await readPackageConfig();
+    const targets = Object.values(packageConfig.exports).flatMap((conditions) =>
+      Object.values(conditions)
+    );
+
+    expect(targets.length).toBeGreaterThan(0);
+    for (const target of targets) {
+      expect(isCoveredByFiles(target, packageConfig.files)).toBe(true);
+      expect(await Bun.file(target).exists()).toBe(true);
+    }
   });
 
   it("includes packaged well-known route files", async () => {
-    const denoConfig = JSON.parse(
-      await Deno.readTextFile("deno.json"),
-    ) as DenoPublishConfig;
-    const packageConfig = JSON.parse(
-      await Deno.readTextFile("package.json"),
-    ) as NpmPackageConfig;
+    const packageConfig = await readPackageConfig();
 
-    expect(denoConfig.publish.include).toContain("src/**/*.ts");
-    expect(denoConfig.publish.include).toContain("types/worker.d.ts");
     expect(packageConfig.files).toContain("src");
-
     for (const route of packagedWellKnownRoutes) {
-      await Deno.stat(route);
+      expect(await Bun.file(route).exists()).toBe(true);
     }
   });
 });

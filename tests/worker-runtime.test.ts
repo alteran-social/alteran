@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { createCorsPreflightResponse } from '../src/lib/cors';
 import { isLocalDebugAllowed } from '../src/lib/local-debug';
 import { normalizePdsRequestForAstro } from '../src/worker/normalize-request';

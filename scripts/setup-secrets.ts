@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run -A
+#!/usr/bin/env bun
 /**
  * Bootstrap secrets for Alteran PDS (Cloudflare Workers)
  *
@@ -8,25 +8,25 @@
  * local development.
  *
  * Usage examples:
- *   deno task secrets:setup -- --env production --did did:web:example.com --handle user.example.com
- *   deno run -A scripts/setup-secrets.ts --write-dev-vars --did did:web:example.com --handle user.example.com
- *   deno run -A scripts/setup-secrets.ts --env staging
+ *   bun run secrets:setup --env production --did did:web:example.com --handle user.example.com
+ *   bun scripts/setup-secrets.ts --write-dev-vars --did did:web:example.com --handle user.example.com
+ *   bun scripts/setup-secrets.ts --env staging
  */
 
 import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 
 function getArgument(name: string, fallback?: string): string | undefined {
-  const index = Deno.args.findIndex(
+  const index = process.argv.slice(2).findIndex(
     (entry) => entry === name || entry.startsWith(`${name}=`),
   );
   if (index === -1) return fallback;
-  const value = Deno.args[index];
+  const value = process.argv.slice(2)[index];
   if (value.includes("=")) return value.split("=").slice(1).join("=");
-  return Deno.args[index + 1] ?? fallback;
+  return process.argv.slice(2)[index + 1] ?? fallback;
 }
 
 function hasFlag(name: string): boolean {
-  return Deno.args.includes(name);
+  return process.argv.slice(2).includes(name);
 }
 
 function encodeBase64(bytes: Uint8Array): string {
@@ -74,15 +74,7 @@ function printHeader(title: string): void {
 }
 
 async function fileExists(path: string): Promise<boolean> {
-  try {
-    await Deno.stat(path);
-    return true;
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) {
-      return false;
-    }
-    throw error;
-  }
+  return await Bun.file(path).exists();
 }
 
 async function main(): Promise<void> {
@@ -148,21 +140,21 @@ async function main(): Promise<void> {
         `REPO_KEM_KEY=${kemKey.privateKeyHex}`,
         `PDS_CORS_ORIGIN=*`,
       ].join("\n") + "\n";
-      await Deno.writeTextFile(targetPath, content);
+      await Bun.write(targetPath, content);
       console.log(`\nWrote ${targetPath}`);
     }
   }
 
   console.log("\nDone. Next steps:");
-  console.log("- Apply D1 migrations: deno task db:apply");
-  console.log("- Publish #atproto_kem to PLC (if did:plc): deno run -A scripts/publish-kem-key.ts --pds https://<your-host> --identifier <your-handle>");
-  console.log(`- Deploy: deno task deploy${environmentFlag}`);
+  console.log("- Apply D1 migrations: bun run db:apply");
+  console.log("- Publish #atproto_kem to PLC (if did:plc): bun scripts/publish-kem-key.ts --pds https://<your-host> --identifier <your-handle>");
+  console.log(`- Deploy: bun run build && bunx wrangler deploy${environmentFlag}`);
 }
 
 if (import.meta.main) {
   main().catch((error: unknown) => {
     const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
     console.error(detail);
-    Deno.exit(1);
+    process.exit(1);
   });
 }

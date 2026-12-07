@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run -A
+#!/usr/bin/env bun
 /**
  * Verifies that all MST node blocks referenced by the current repo root
  * exist in D1 blockstore. Prints any missing CIDs.

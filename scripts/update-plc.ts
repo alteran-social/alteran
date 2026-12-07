@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run -A
+#!/usr/bin/env bun
 /**
  * update-plc.ts
  *
@@ -13,7 +13,7 @@
  * - Verify PLC doc and optionally request crawl from relay(s)
  *
  * Usage examples:
- *   deno run -A scripts/update-plc.ts \
+ *   bun scripts/update-plc.ts \
  *     --new https://rawkode.dev --old https://bsky.social \
  *     --did did:plc:xxxx --handle rawkode.dev \
  *     --new-pass "$NEW_PWD" --old-pass "$OLD_PWD"
@@ -38,25 +38,32 @@ function parseArgs(argv: string[]): Args {
   return out
 }
 
-async function readLine(): Promise<string> {
-  const buf = new Uint8Array(4096)
-  const n = await Deno.stdin.read(buf)
-  return new TextDecoder().decode(buf.subarray(0, n ?? 0)).trim()
+// One iterator serves every prompt: ending a `for await` over stdin
+// destroys the stream, so later prompts would fail.
+let standardInput: AsyncIterator<Uint8Array> | undefined
+let pendingInput: number[] = []
+
+async function readInputByte(): Promise<number | null> {
+  standardInput ??= (process.stdin as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
+  while (pendingInput.length === 0) {
+    const next = await standardInput.next()
+    if (next.done) return null
+    pendingInput = Array.from(next.value)
+  }
+  return pendingInput.shift() ?? null
 }
 
-async function readLineRaw(): Promise<string> {
+async function readLine(hidden: boolean): Promise<string> {
   const chunks: number[] = []
-  const byte = new Uint8Array(1)
   while (true) {
-    const n = await Deno.stdin.read(byte)
-    if (n === null) break
-    const b = byte[0]
-    if (b === 0x03) {
-      await Deno.stdout.write(new TextEncoder().encode('\n'))
-      Deno.exit(130)
+    const b = await readInputByte()
+    if (b === null) break
+    if (hidden && b === 0x03) {
+      process.stdout.write('\n')
+      process.exit(130)
     }
     if (b === 0x0d || b === 0x0a) break
-    if (b === 0x7f || b === 0x08) {
+    if (hidden && (b === 0x7f || b === 0x08)) {
       if (chunks.length > 0) chunks.pop()
       continue
     }
@@ -66,19 +73,20 @@ async function readLineRaw(): Promise<string> {
 }
 
 async function prompt(label: string, hidden = false): Promise<string> {
-  const encoder = new TextEncoder()
-  await Deno.stdout.write(encoder.encode(label + ': '))
-  if (!hidden) return await readLine()
+  process.stdout.write(label + ': ')
+  const raw = hidden && process.stdin.isTTY
+  if (raw) process.stdin.setRawMode(true)
   try {
-    Deno.stdin.setRaw(true)
-  } catch {
-    return await readLine()
-  }
-  try {
-    return await readLineRaw()
+    return await readLine(raw)
   } finally {
-    try { Deno.stdin.setRaw(false) } catch { /* not a TTY */ }
-    await Deno.stdout.write(encoder.encode('\n'))
+    if (raw) {
+      process.stdin.setRawMode(false)
+      process.stdout.write('\n')
+    }
+    // Released between prompts so stdin does not keep the process alive;
+    // the next read resumes it.
+    process.stdin.pause()
+    if (process.stdin.isTTY) process.stdin.unref()
   }
 }
 
@@ -94,7 +102,7 @@ async function httpJson(method: string, url: string, opts?: { headers?: Record<s
 }
 
 async function main() {
-  const args = parseArgs(Deno.args)
+  const args = parseArgs(process.argv.slice(2))
 
   const NEW = String(args.new || 'https://rawkode.dev').replace(/\/?$/, '')
   let OLD = typeof args.old === 'string' ? String(args.old).replace(/\/?$/, '') : ''
@@ -102,12 +110,12 @@ async function main() {
   const HANDLE = String(args.handle || 'rawkode.dev')
   if (!DID || !DID.startsWith('did:plc:')) {
     console.error('ERROR: --did did:plc:... is required')
-    Deno.exit(2)
+    process.exit(2)
   }
 
-  let NEW_PASS = typeof args['new-pass'] === 'string' ? String(args['new-pass']) : (Deno.env.get('UPDATE_PLC_NEW_PASS') || Deno.env.get('NEW_PASS') || '')
-  let OLD_PASS = typeof args['old-pass'] === 'string' ? String(args['old-pass']) : (Deno.env.get('UPDATE_PLC_OLD_PASS') || Deno.env.get('OLD_PASS') || '')
-  let TOKEN = typeof args['token'] === 'string' ? String(args['token']) : (Deno.env.get('UPDATE_PLC_TOKEN') || Deno.env.get('PLC_TOKEN') || '')
+  let NEW_PASS = typeof args['new-pass'] === 'string' ? String(args['new-pass']) : (process.env['UPDATE_PLC_NEW_PASS'] || process.env['NEW_PASS'] || '')
+  let OLD_PASS = typeof args['old-pass'] === 'string' ? String(args['old-pass']) : (process.env['UPDATE_PLC_OLD_PASS'] || process.env['OLD_PASS'] || '')
+  let TOKEN = typeof args['token'] === 'string' ? String(args['token']) : (process.env['UPDATE_PLC_TOKEN'] || process.env['PLC_TOKEN'] || '')
   const NO_CRAWL = Boolean(args['no-crawl'] || false)
   const RELAYS = String(args.relays || 'bsky.network').split(',').map(s => s.trim()).filter(Boolean)
 
@@ -119,7 +127,7 @@ async function main() {
       NEW_PASS = await prompt(`Password for ${HANDLE} on NEW (${NEW})`, true)
     } catch {
       console.error('No interactive input available. Pass --new-pass or set env NEW_PASS / UPDATE_PLC_NEW_PASS')
-      Deno.exit(9)
+      process.exit(9)
     }
   }
 
@@ -140,14 +148,14 @@ async function main() {
   }
   if (!OLD) {
     console.error('ERROR: Could not infer --old from PLC doc; please pass --old https://current.host')
-    Deno.exit(2)
+    process.exit(2)
   }
   if (!OLD_PASS) {
     try {
       OLD_PASS = await prompt(`Password for ${HANDLE} on OLD (${OLD})`, true)
     } catch {
       console.error('No interactive input available. Pass --old-pass or set env OLD_PASS / UPDATE_PLC_OLD_PASS')
-      Deno.exit(10)
+      process.exit(10)
     }
   }
 
@@ -155,7 +163,7 @@ async function main() {
   const createNew = await httpJson('POST', `${NEW}/xrpc/com.atproto.server.createSession`, { body: { identifier: HANDLE, password: NEW_PASS } })
   if (!createNew.ok || !createNew.json?.accessJwt) {
     console.error('[ERROR] NEW createSession failed', createNew.status, createNew.json)
-    Deno.exit(3)
+    process.exit(3)
   }
   const ACCESS_NEW = createNew.json.accessJwt as string
 
@@ -163,7 +171,7 @@ async function main() {
   const createOld = await httpJson('POST', `${OLD}/xrpc/com.atproto.server.createSession`, { body: { identifier: HANDLE, password: OLD_PASS } })
   if (!createOld.ok || !createOld.json?.accessJwt) {
     console.error('[ERROR] OLD createSession failed', createOld.status, createOld.json)
-    Deno.exit(4)
+    process.exit(4)
   }
   const ACCESS_OLD = createOld.json.accessJwt as string
 
@@ -172,7 +180,7 @@ async function main() {
   if (!credsRes.ok || !credsRes.json?.verificationMethods?.atproto) {
     console.error('[ERROR] getRecommendedDidCredentials failed', credsRes.status, credsRes.json)
     console.error('HINT: Ensure REPO_SIGNING_KEY is set and deployed on NEW')
-    Deno.exit(5)
+    process.exit(5)
   }
   const CREDS = credsRes.json
   console.log(`[INFO] Recommended atproto: ${CREDS.verificationMethods.atproto}`)
@@ -187,11 +195,11 @@ async function main() {
       TOKEN = await prompt('Enter PLC token from email', false)
     } catch {
       console.error('No interactive input available. Pass --token or set env PLC_TOKEN / UPDATE_PLC_TOKEN')
-      Deno.exit(11)
+      process.exit(11)
     }
     if (!TOKEN) {
       console.error('[ERROR] No PLC token provided')
-      Deno.exit(6)
+      process.exit(6)
     }
   }
 
@@ -209,7 +217,7 @@ async function main() {
   const OP = signRes.json?.operation
   if (!signRes.ok || !OP) {
     console.error('[ERROR] signPlcOperation failed', signRes.status, signRes.json)
-    Deno.exit(7)
+    process.exit(7)
   }
 
   console.log('[INFO] Submitting PLC operation via NEW')
@@ -227,7 +235,7 @@ async function main() {
     } catch (e: any) {
       console.error('[ERROR] Direct PLC submit failed', e?.message || e)
       console.error('Response from NEW submit:', subRes.json)
-      Deno.exit(8)
+      process.exit(8)
     }
   } else {
     console.log('[SUCCESS] PLC operation submitted')
@@ -267,4 +275,4 @@ async function main() {
   console.log('\nDone. If the PLC doc shows the new key and endpoint, AppView should ingest new commits shortly.')
 }
 
-main().catch((e) => { console.error('[FATAL]', e?.stack || String(e)); Deno.exit(1) })
+main().catch((e) => { console.error('[FATAL]', e?.stack || String(e)); process.exit(1) })

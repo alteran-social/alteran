@@ -68,7 +68,11 @@ export async function GET({ locals, request, url }: APIContext): Promise<Respons
       throw new BlobNotFound('Blob not found');
     }
 
-    const body = await buildAbortableR2ResponseBody(object, request.signal);
+    // workers-types and DOM declare distinct ReadableStream types.
+    const body = buildAbortableR2ResponseBody(
+      object.body as unknown as ReadableStream<Uint8Array>,
+      request.signal,
+    );
     const headers = new Headers({
       'Content-Type': blobMetadata.mime || 'application/octet-stream',
       'Content-Length': String(blobMetadata.size),

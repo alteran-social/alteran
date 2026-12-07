@@ -1,5 +1,4 @@
-import { describe, it } from './helpers/bdd';
-import { expect } from '@std/expect';
+import { describe, it, expect } from "bun:test";
 import { parseCid } from '@atproto/lex-data';
 import { type DidString, SpaceRef, type SpaceRefString } from '@atproto/syntax';
 import type { APIContext } from 'astro';

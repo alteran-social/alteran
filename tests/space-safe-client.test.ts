@@ -1,5 +1,4 @@
-import { beforeEach, describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { beforeEach, describe, it, expect } from "bun:test";
 import { P256Keypair, Secp256k1Keypair, formatMultikey } from "@atproto/crypto";
 import type { Env } from "../src/env";
 import {

@@ -9,8 +9,7 @@
  * - Garbage collection
  */
 
-import { describe, it as test, beforeEach } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it as test, beforeEach, expect } from "bun:test";
 import { R2BlobStore } from '../src/services/r2-blob-store';
 import { putBlobRef, setRecordBlobUsage, listOrphanBlobKeys, deleteBlobByKey } from '../src/db/dal';
 

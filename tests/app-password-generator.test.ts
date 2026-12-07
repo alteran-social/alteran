@@ -1,5 +1,4 @@
-import { describe, it } from './helpers/bdd.ts';
-import { expect } from '@std/expect';
+import { describe, it, expect } from "bun:test";
 import { generateAppPasswordSecret, isAppPasswordFormat } from '../src/lib/app-password.ts';
 
 describe('app-password generator', () => {

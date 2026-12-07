@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { readJsonBounded } from '../src/lib/util';
 
 describe('JSON size limit boundary', () => {

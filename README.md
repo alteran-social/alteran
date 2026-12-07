@@ -9,8 +9,8 @@ This repository now ships an Astro integration that turns any Cloudflare Worker-
 
 ```bash
 npm install @alteran-social/astro
-# or, in a Deno project
-deno add npm:@alteran-social/astro
+# or, with Bun
+bun add @alteran-social/astro
 ```
 
 ```ts
@@ -80,29 +80,29 @@ When the retry queues are idle, `scheduled()` performs a single indexed read and
 
 Helpers like `onRequest`, `seed`, and `validateConfigOrThrow` are also exported from `@alteran-social/astro/worker` if you need to build more advanced wrappers (for example, to add request instrumentation before delegating to the PDS handler).
 
-To install dependencies:
+To work on Alteran itself you need [Bun](https://bun.sh) (the version in `package.json`'s `packageManager`) and Node.js 22.12 or newer, which Astro, Wrangler and Quint run under. To install dependencies:
 
 ```bash
-deno install
+bun install
 ```
 
 Dev server (Vite dev):
 
 ```bash
-deno task dev
+bun run dev
 ```
 
 Cloudflare local dev (optional):
 
 ```bash
-deno run -A npm:wrangler dev --local
+bunx wrangler dev --local
 ```
 
 Build and deploy:
 
 ```bash
-deno task build
-deno task deploy
+bun run build
+bun run deploy
 ```
 
 Health endpoints: `GET /health` and `GET /ready` return `200 ok`.
@@ -121,7 +121,7 @@ Rate limiting & limits
 - JSON body size cap via `PDS_MAX_JSON_BYTES` (default 1048576/1 MiB, enough for a full 200-write `applyWrites` batch).
 - CORS: allow `*` by default in dev. In production, set `PDS_CORS_ORIGIN` to a CSV of allowed origins (e.g., `https://example.com,https://app.example.com`). Requests with an `Origin` not in this set are denied at the CORS layer (no wildcard fallback).
 
-This project targets Cloudflare Workers via Astro with `@cloudflare/vite-plugin`, and is developed with Deno as the task runner / package manager.
+This project targets Cloudflare Workers via Astro with `@cloudflare/vite-plugin`, and is developed with Bun as the package manager, script runner and test runner.
 
 ## Database Migrations
 
@@ -130,9 +130,9 @@ This project uses Drizzle Kit for database schema management and migrations.
 ### Migration Workflow
 
 1. **Modify Schema**: Edit [`src/db/schema.ts`](src/db/schema.ts:1) to add/modify tables or indexes
-2. **Generate Migration**: Run `deno task db:generate` to create a new migration file in `migrations/`
+2. **Generate Migration**: Run `bun run db:generate` to create a new migration file in `migrations/`
 3. **Review Migration**: Check the generated SQL in `migrations/XXXX_*.sql`
-4. **Apply Locally**: Run `deno task db:apply:local` to apply to local D1 database
+4. **Apply Locally**: Run `bun run db:apply:local` to apply to local D1 database
 5. **Apply to Production**: Run `wrangler d1 migrations apply pds --remote` after deployment
 
 ### Migration Versioning
@@ -206,7 +206,7 @@ Set these secrets for each environment using `wrangler secret put <NAME> --env <
 ```bash
 # One-shot bootstrap (recommended)
 # Generates all required secrets and prints wrangler commands
-deno run -A scripts/setup-secrets.ts --env production --did did:web:example.com --handle user.example.com
+bun scripts/setup-secrets.ts --env production --did did:web:example.com --handle user.example.com
 
 # After generation, set secrets (example for production)
 wrangler secret put PDS_DID --env production
@@ -292,8 +292,8 @@ See [`wrangler.jsonc`](wrangler.jsonc:40) for environment-specific configuration
 
 
 Debugging & storage
-- D1 schema/migrations: generated with Drizzle Kit into `drizzle/`. Generate with `deno run -A npm:drizzle-kit generate`.
-- Apply schema locally: `deno run -A npm:wrangler d1 migrations apply pds --local` (requires dev DB named `pds`).
+- D1 schema/migrations: generated with Drizzle Kit into `migrations/`. Generate with `bun run db:generate`.
+- Apply schema locally: `bun run db:apply:local` (applies to the local D1 database named `alteran`).
 - Bootstrap route (alt): `POST /debug/db/bootstrap` creates a minimal `record` table.
 - Insert a test record: `POST /debug/record` with `{ "uri": "at://did:example/app.bsky.feed.post/123", "json": {"msg":"hi"} }`.
 - Get a record: `GET /debug/record?uri=at://did:example/app.bsky.feed.post/123`.
@@ -382,7 +382,7 @@ This PDS now implements full AT Protocol core compliance with:
 ### 1. Generate Secrets
 ```bash
 # Recommended: bootstrap all secrets (prints wrangler commands)
-deno run -A scripts/setup-secrets.ts --env production --did did:web:example.com --handle user.example.com
+bun scripts/setup-secrets.ts --env production --did did:web:example.com --handle user.example.com
 
 # Alternatively, supply your own secp256k1 key (32‑byte hex/base64)
 ```
@@ -416,8 +416,8 @@ limits, and timeouts.
 
 ### 3. Run Database Migration
 ```bash
-deno task db:generate
-deno task db:apply:local
+bun run db:generate
+bun run db:apply:local
 ```
 
 Upgrade note: migration `0009_oauth_session_state` revokes existing refresh
@@ -428,13 +428,13 @@ flows.
 
 ### 4. Run Tests
 ```bash
-deno test -A tests/mst.test.ts
-deno test -A tests/commit.test.ts
+bun run test mst
+bun run test commit
 ```
 
 ### 5. Start Development
 ```bash
-deno task dev
+bun run dev
 ```
 
 ## Testing the Implementation
@@ -640,22 +640,22 @@ PDS_BLOB_QUOTA_BYTES=10737418240  # Default: 10GB
 
 ```bash
 # Performance tests
-deno test -A tests/performance.test.ts
+bun run test performance
 
 # Memory tests
-deno test -A tests/memory.test.ts
+bun run test memory
 
 # Blob tests
-deno test -A tests/blob.test.ts
+bun run test blob
 
 # Identity tests
-deno test -A tests/identity.test.ts
+bun run test identity
 
 # Federation tests
-deno test -A tests/federation.test.ts
+bun run test federation
 
 # Compliance tests
-deno test -A tests/compliance.test.ts
+bun run test compliance
 ```
 
 ### Documentation

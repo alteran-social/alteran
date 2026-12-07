@@ -1,5 +1,4 @@
-import { describe, it } from './helpers/bdd';
-import { expect } from '@std/expect';
+import { describe, it, expect } from "bun:test";
 import { checkRate, pruneExpiredRateLimitWindows } from '../src/lib/ratelimit';
 import { makeEnv } from './helpers/env';
 

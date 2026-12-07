@@ -1,7 +1,6 @@
-import { describe, it, beforeAll, afterAll } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, beforeAll, afterAll, expect } from "bun:test";
 import * as dagCbor from '@ipld/dag-cbor';
-import { fork } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import getPort from 'get-port';
 import dotenv from 'dotenv';
 
@@ -39,7 +38,13 @@ describeApp('app basics', () => {
 
   beforeAll(async () => {
     port = await getPort();
-    app = fork('./node_modules/astro/astro.js', ['dev', '--port', String(port)], { silent: true });
+    // Astro runs under Node, as `bun run dev` does via its shebang.
+    app = spawn('node', ['./node_modules/astro/bin/astro.mjs', 'dev', '--port', String(port)], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    app.once('error', (error: Error) => {
+      serverLogs.push(`failed to start node: ${error.message}`);
+    });
     app.stdout?.on('data', (data: Buffer) => {
       serverLogs.push(data.toString());
     });

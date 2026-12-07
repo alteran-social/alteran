@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { makeEnv } from "./helpers/env";
 import { AuthScope, bearerAccessContext, oauthAccessContext } from "../src/lib/auth-scope";
 import { proxyAppView } from "../src/lib/appview/proxy";

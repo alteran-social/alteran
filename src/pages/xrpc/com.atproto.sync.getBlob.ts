@@ -61,8 +61,7 @@ export async function GET({ locals, url }: APIContext) {
       return blobNotFound();
     }
 
-    const body = await responseBody(object);
-    return new Response(body, {
+    return new Response(object.body as unknown as BodyInit, {
       status: 200,
       headers: {
         'Content-Type': blobMeta.mime,
@@ -111,41 +110,4 @@ function isValidCid(cid: string): boolean {
   } catch {
     return false;
   }
-}
-
-async function responseBody(object: {
-  body: unknown;
-  arrayBuffer(): Promise<ArrayBuffer>;
-}): Promise<BodyInit> {
-  try {
-    return localReadableStream(object.body as ReadableStream<Uint8Array>);
-  } catch (error) {
-    // Miniflare exposes R2 bodies via a workerd object that can't be cloned
-    // across the worker boundary; fall back to a buffered read when that happens.
-    if (error instanceof Error && error.message.includes('can not be cloned')) {
-      return object.arrayBuffer();
-    }
-    throw error;
-  }
-}
-
-function localReadableStream(source: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-  const reader = source.getReader();
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const chunk = await reader.read();
-        if (chunk.done) {
-          controller.close();
-          return;
-        }
-        controller.enqueue(new Uint8Array(chunk.value));
-      } catch (error) {
-        controller.error(error);
-      }
-    },
-    cancel(reason) {
-      return reader.cancel(reason);
-    },
-  });
 }
