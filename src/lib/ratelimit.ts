@@ -35,6 +35,14 @@ export type RateLimitOptions = {
 };
 
 const WINDOW_MILLISECONDS = 60_000;
+const WINDOW_SECONDS = WINDOW_MILLISECONDS / 1000;
+
+type RateLimitStatus = {
+  readonly limit: number;
+  readonly remaining: number;
+  readonly windowEndMilliseconds: number;
+  readonly now: number;
+};
 
 function currentWindowStart(now: number): number {
   return Math.floor(now / WINDOW_MILLISECONDS) * WINDOW_MILLISECONDS;
@@ -74,7 +82,8 @@ export async function checkRate(
   try {
     const limit = resolveLimit(environment, bucket, options.limit);
     const cost = Math.max(1, Math.floor(options.cost ?? 1));
-    const windowStart = currentWindowStart(Date.now());
+    const now = Date.now();
+    const windowStart = currentWindowStart(now);
     const rateLimitKey = options.key
       ?? request.headers.get('cf-connecting-ip')
       ?? request.headers.get('x-forwarded-for')
@@ -89,8 +98,18 @@ export async function checkRate(
          SET count = count + ?
          WHERE bucket = ? AND key = ? AND window_start = ? AND count + ? <= ?`,
       ).bind(cost, bucket, rateLimitKey, windowStart, cost, limit),
+      environment.ALTERAN_DB.prepare(
+        'SELECT count FROM rate_limit WHERE bucket = ? AND key = ? AND window_start = ?',
+      ).bind(bucket, rateLimitKey, windowStart),
     ]);
-    if (changedRows(results[1]) !== 1) return rateLimited(bucket);
+    if (changedRows(results[1]) !== 1) {
+      return rateLimited(bucket, {
+        limit,
+        remaining: Math.max(0, limit - consumedCount(results[2])),
+        windowEndMilliseconds: windowStart + WINDOW_MILLISECONDS,
+        now,
+      });
+    }
 
     return null;
   } catch (error) {
@@ -124,6 +143,12 @@ function changedRows(result: unknown): number {
   return typeof changes === 'number' ? changes : 0;
 }
 
+function consumedCount(result: unknown): number {
+  const rows = (result as { results?: readonly { count?: unknown }[] } | undefined)?.results;
+  const count = rows?.[0]?.count;
+  return typeof count === 'number' ? count : 0;
+}
+
 function rateLimitResponseHeaders(bucket: RateLimitBucket): Record<string, string> {
   if (!PRIVATE_NO_STORE_BUCKETS.has(bucket)) {
     return { 'Content-Type': 'application/json' };
@@ -135,10 +160,20 @@ function rateLimitResponseHeaders(bucket: RateLimitBucket): Record<string, strin
   };
 }
 
-function rateLimited(bucket: RateLimitBucket): Response {
-  return new Response(JSON.stringify({ error: 'RateLimited' }), {
+// Header names and units follow @atproto/xrpc-server's HttpRateLimiter so
+// clients can back off until the window resets instead of guessing.
+function rateLimited(bucket: RateLimitBucket, status: RateLimitStatus): Response {
+  const retryAfterSeconds = Math.max(1, Math.ceil((status.windowEndMilliseconds - status.now) / 1000));
+  return new Response(JSON.stringify({ error: 'RateLimitExceeded', message: 'Rate limit exceeded' }), {
     status: 429,
-    headers: rateLimitResponseHeaders(bucket),
+    headers: {
+      ...rateLimitResponseHeaders(bucket),
+      'RateLimit-Limit': String(status.limit),
+      'RateLimit-Remaining': String(status.remaining),
+      'RateLimit-Reset': String(Math.floor(status.windowEndMilliseconds / 1000)),
+      'RateLimit-Policy': `${status.limit};w=${WINDOW_SECONDS}`,
+      'Retry-After': String(retryAfterSeconds),
+    },
   });
 }
 

@@ -263,20 +263,23 @@ export async function encodeBlocksForCommit(
   return encodeCar([commitCid], blocks);
 }
 
+export type RecordProofCar =
+  | { readonly tag: 'headNotFound' }
+  | { readonly tag: 'proof'; readonly bytes: Uint8Array };
+
 /**
  * Build a CAR proving existence or non-existence of a record at collection/rkey
  * Root is the latest signed commit block; includes MST path nodes and record block if present.
  */
 export async function buildRecordProofCar(
   env: Env,
-  did: string,
   collection: string,
   rkey: string,
-): Promise<{ bytes: Uint8Array }> {
+): Promise<RecordProofCar> {
   const db = drizzle(env.ALTERAN_DB);
   const tip = await db.select().from(commit_log).orderBy(desc(commit_log.seq)).limit(1).get();
   if (!tip) {
-    throw new NotFound('HeadNotFound');
+    return { tag: 'headNotFound' };
   }
 
   // Reconstruct signed commit block and CID
@@ -309,40 +312,38 @@ export async function buildRecordProofCar(
 
   while (cursor) {
     const bytes = await blockstore.get(cursor);
-    if (!bytes) break;
+    // A missing or undecodable node means the proof cannot be built; returning
+    // a partial CAR would read as a valid proof of absence.
+    if (!bytes) throw new Error(`MST node missing from blockstore: ${cursor.toString()}`);
     pathBlocks.push({ cid: cursor, bytes });
-    try {
-      const node: any = dagCbor.decode(bytes);
-      // Reconstruct ordered entries: [l? subtree], then (leaf, subtree?)*
-      type Entry = { kind: 'tree'; cid: CID } | { kind: 'leaf'; key: string; value: CID };
-      const entries: Entry[] = [];
-      if (node?.l) entries.push({ kind: 'tree', cid: CID.asCID(node.l) ?? CID.parse(String(node.l)) });
-      let lastKey = '';
-      for (const e of (node?.e ?? [])) {
-        const keyStr = new TextDecoder('ascii').decode(e.k as Uint8Array);
-        const fullKey = lastKey.slice(0, e.p as number) + keyStr;
-        entries.push({ kind: 'leaf', key: fullKey, value: CID.asCID(e.v) ?? CID.parse(String(e.v)) });
-        lastKey = fullKey;
-        if (e.t) entries.push({ kind: 'tree', cid: CID.asCID(e.t) ?? CID.parse(String(e.t)) });
-      }
-      // Find first leaf >= key
-      let index = entries.findIndex((en) => en.kind === 'leaf' && (en as any).key >= key);
-      if (index < 0) index = entries.length;
-      const found = entries[index];
-      if (found && found.kind === 'leaf' && (found as any).key === key) {
-        recordCid = found.value;
-        break;
-      }
-      const prev = entries[index - 1];
-      if (prev && prev.kind === 'tree') {
-        cursor = prev.cid;
-        continue;
-      }
-      // Not found and no subtree to descend
-      break;
-    } catch {
+    const node: any = dagCbor.decode(bytes);
+    // Reconstruct ordered entries: [l? subtree], then (leaf, subtree?)*
+    type Entry = { kind: 'tree'; cid: CID } | { kind: 'leaf'; key: string; value: CID };
+    const entries: Entry[] = [];
+    if (node?.l) entries.push({ kind: 'tree', cid: CID.asCID(node.l) ?? CID.parse(String(node.l)) });
+    let lastKey = '';
+    for (const e of (node?.e ?? [])) {
+      const keyStr = new TextDecoder('ascii').decode(e.k as Uint8Array);
+      const fullKey = lastKey.slice(0, e.p as number) + keyStr;
+      entries.push({ kind: 'leaf', key: fullKey, value: CID.asCID(e.v) ?? CID.parse(String(e.v)) });
+      lastKey = fullKey;
+      if (e.t) entries.push({ kind: 'tree', cid: CID.asCID(e.t) ?? CID.parse(String(e.t)) });
+    }
+    // Find first leaf >= key
+    let index = entries.findIndex((en) => en.kind === 'leaf' && (en as any).key >= key);
+    if (index < 0) index = entries.length;
+    const found = entries[index];
+    if (found && found.kind === 'leaf' && (found as any).key === key) {
+      recordCid = found.value;
       break;
     }
+    const prev = entries[index - 1];
+    if (prev && prev.kind === 'tree') {
+      cursor = prev.cid;
+      continue;
+    }
+    // Not found and no subtree to descend
+    break;
   }
 
   // Assemble CAR: commit as root; include path nodes; include record block if present
@@ -354,10 +355,11 @@ export async function buildRecordProofCar(
   }
   if (recordCid) {
     const bytes = await blockstore.get(recordCid);
-    if (bytes) blocks.push({ cid: recordCid, bytes });
+    if (!bytes) throw new Error(`Record block missing from blockstore: ${recordCid.toString()}`);
+    blocks.push({ cid: recordCid, bytes });
   }
   const bytes = encodeCar([commitCid], blocks);
-  return { bytes };
+  return { tag: 'proof', bytes };
 }
 
 /**
