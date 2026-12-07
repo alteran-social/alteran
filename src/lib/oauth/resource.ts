@@ -5,7 +5,7 @@ import { verifyAccessToken } from '../session-tokens';
 import { decodeProtectedHeader, importJWK, compactVerify, type JWK as JoseJWK } from 'jose';
 import { cleanupExpiredOAuthReplaySecrets, createSecretOnce, getOAuthSession, getSecret, setSecret } from '../../db/account';
 import { getAccountState } from '../../db/dal';
-import { jwkThumbprint } from './dpop';
+import { dpopHtu, jwkThumbprint } from './dpop';
 import {
   bearerAccessContext,
   isBearerAccessScope,
@@ -38,9 +38,6 @@ function b64url(bytes: Uint8Array | ArrayBuffer): string {
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function urlWithoutHash(u: string): string {
-  try { const url = new URL(u); url.hash = ''; return url.toString(); } catch { return u; }
-}
 // removed local b64urlToBytes and DER helpers; jose handles verification
 
 async function getNonce(env: Env): Promise<string> {
@@ -129,10 +126,9 @@ async function verifyDpopAccess(env: Env, request: Request, accessToken: string)
   const header = decodeProtectedHeader(dpop) as any;
   if (header.typ !== 'dpop+jwt' || header.alg !== 'ES256' || !header.jwk) throw new ResourceAuthError('use_dpop_nonce', { nonce });
   const method = request.method.toUpperCase();
-  const url = urlWithoutHash(request.url);
   const verified = await compactVerify(dpop, await importJWK(header.jwk as JoseJWK, 'ES256'));
   const payload = JSON.parse(new TextDecoder().decode(verified.payload));
-  if (payload.htm !== method || payload.htu !== url) throw new ResourceAuthError('use_dpop_nonce', { nonce });
+  if (payload.htm !== method || typeof payload.htu !== 'string' || dpopHtu(payload.htu) !== dpopHtu(request.url)) throw new ResourceAuthError('use_dpop_nonce', { nonce });
   const now = Math.floor(Date.now()/1000);
   if (typeof payload.iat !== 'number' || now - payload.iat > 300) throw new ResourceAuthError('use_dpop_nonce', { nonce });
   if (payload.iat - now > 30) throw new ResourceAuthError('use_dpop_nonce', { nonce });

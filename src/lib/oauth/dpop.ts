@@ -84,9 +84,14 @@ export async function consumeDpopVerificationJti(
   await consumeDpopJti(env, kind, verification.payload.jti, typeof iat === 'number' ? iat : 0);
 }
 
-function urlWithoutHash(u: string): string {
+// RFC 9449 §4.3: a proof's `htu` names the request URI without its query
+// and fragment, so a GET with query parameters must match on the bare URI.
+// Both sides are normalised, as the reference provider does, so a client
+// that leaves the query in `htu` is still accepted.
+export function dpopHtu(u: string): string {
   try {
     const url = new URL(u);
+    url.search = '';
     url.hash = '';
     return url.toString();
   } catch {
@@ -122,8 +127,7 @@ export async function verifyDpop(
   const payload = JSON.parse(new TextDecoder().decode(verified.payload)) as Record<string, unknown>;
 
   const method = request.method.toUpperCase();
-  const url = urlWithoutHash(request.url);
-  if (payload.htm !== method || payload.htu !== url) {
+  if (payload.htm !== method || typeof payload.htu !== 'string' || dpopHtu(payload.htu) !== dpopHtu(request.url)) {
     throw new DpopNonceError('DPoP htm/htu mismatch', nonce);
   }
 

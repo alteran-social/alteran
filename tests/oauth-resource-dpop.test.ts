@@ -71,6 +71,18 @@ describe('OAuth resource DPoP binding', () => {
     expect(result?.scope).toBe('atproto transition:generic');
   });
 
+  it('matches htu without the query string, as RFC 9449 requires', async () => {
+    const env = await makeEnv();
+    const key = await makeDpopKey();
+    const access = await issueOAuthAccess(env, key);
+    const base = 'https://pds.example/xrpc/com.atproto.space.listRecords';
+    const proof = await signResourceDpop(env, key, 'GET', base, access);
+    const result = await verifyResourceRequestHybrid(env, new Request(`${base}?space=ats%3A%2F%2Fexample&limit=50`, {
+      headers: { authorization: `DPoP ${access}`, dpop: proof },
+    }));
+    expect(result?.did).toBe('did:example:test');
+  });
+
   it('authenticates login-only OAuth tokens without granting repo writes', async () => {
     const env = await makeEnv();
     const key = await makeDpopKey();
