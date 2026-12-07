@@ -145,7 +145,7 @@ describe('OAuth single-user consent', () => {
       expect(res.headers.get('Content-Security-Policy')).toBe(
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
       );
-      expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
+      expect(res.headers.get('Referrer-Policy')).toBe('same-origin');
       const html = await res.text();
       expect(html).toContain('name="password" type="password" autocomplete="current-password" required');
       expect(html).toContain('name="decision" value="deny" type="submit" formnovalidate');
@@ -187,7 +187,8 @@ describe('OAuth single-user consent', () => {
             body: new URLSearchParams({ request_uri: uri, client_id: clientId, csrf, decision: 'allow', password: 'wrong' }).toString(),
           }),
         } as any);
-        expect(bad.status).toBe(302);
+        expect(bad.status).toBe(401);
+        expect(await bad.text()).toContain('That password is incorrect.');
       }
 
       await seedPar(env, 'locked');
