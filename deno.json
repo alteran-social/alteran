@@ -1,6 +1,6 @@
 {
   "name": "@alteran-social/astro",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "exports": "./mod.ts",
   "publish": {
     "include": [

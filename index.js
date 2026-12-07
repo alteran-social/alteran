@@ -208,6 +208,18 @@ export default function alteran(options = {}) {
             resolve: {
               alias: aliasArray,
             },
+            // These CommonJS dependencies are reached only through ESM packages,
+            // so Vite does not pre-bundle them for the workerd SSR and prerender
+            // environments, and evaluating them there fails with
+            // "exports is not defined".
+            ssr: {
+              optimizeDeps: {
+                include: [
+                  '@alteran-social/astro > @atproto/space > structured-headers',
+                  '@alteran-social/astro > @atproto/syntax > iso-datestring-validator',
+                ],
+              },
+            },
           },
         });
 

@@ -28,7 +28,10 @@ const cors = defineMiddleware(async ({ request, locals }, next) => {
 // now throws). Resolve any Secret Store bindings up front and expose the
 // materialized env on `locals.env` so handlers don't need to import
 // `cloudflare:workers` (and re-resolve secrets) themselves.
-const resolveEnv = defineMiddleware(async ({ locals }, next) => {
+// Prerendered pages render at build time, where Secrets Store bindings have no
+// values, and they never serve PDS routes.
+const resolveEnv = defineMiddleware(async ({ locals, isPrerendered }, next) => {
+  if (isPrerendered) return next();
   const resolved = await resolveEnvSecrets(cloudflareEnv as unknown as Env);
   (locals as unknown as { env: Env }).env = resolved;
   return next();
