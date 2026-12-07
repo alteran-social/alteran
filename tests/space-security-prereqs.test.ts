@@ -40,6 +40,9 @@ const CLIENT_ID = "https://client.example/metadata";
 const SIGNING_KEY = "8b5e3d226b44c4c88fbd3d4529f6283fb2b20f6deee8a0b34e7f0a9b12d3e4f1";
 const EXPECTED_CONSENT_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+// The consent page also lets its form redirect to the client's redirect_uri.
+const EXPECTED_CONSENT_PAGE_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://client.example; frame-ancestors 'none'";
 
 function apiContext(environment: Env, request: Request) {
   return { locals: { env: environment }, request } as never;
@@ -85,9 +88,9 @@ async function issueOAuthAccessToken(
   return issued.accessJwt;
 }
 
-function expectConsentSecurityHeaders(response: Response): void {
+function expectConsentSecurityHeaders(response: Response, csp: string = EXPECTED_CONSENT_CSP): void {
   expect(response.headers.get("X-Frame-Options")).toBe("DENY");
-  expect(response.headers.get("Content-Security-Policy")).toBe(EXPECTED_CONSENT_CSP);
+  expect(response.headers.get("Content-Security-Policy")).toBe(csp);
   expect(response.headers.get("Referrer-Policy")).toBe("same-origin");
 }
 
@@ -458,7 +461,7 @@ describe("Phase 1 pre-Spaces security hardening", () => {
           apiContext(environment, new Request(`https://pds.example/oauth/consent?request_uri=${encodeURIComponent(requestUri)}`)),
         );
         expect(getResponse.status).toBe(200);
-        expectConsentSecurityHeaders(getResponse);
+        expectConsentSecurityHeaders(getResponse, EXPECTED_CONSENT_PAGE_CSP);
 
         const csrf = (await getResponse.text()).match(/name="csrf" value="([^"]+)"/)?.[1] ?? "";
         const badOriginResponse = await consentPost(
