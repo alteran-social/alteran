@@ -1,5 +1,4 @@
-import { beforeAll, describe, it } from './helpers/bdd';
-import { expect } from '@std/expect';
+import { beforeAll, describe, it, expect } from "bun:test";
 import { decode, encode } from '@atproto/lex-cbor';
 import { cidForCbor, fromBase64, parseCid, toBase64 } from '@atproto/lex-data';
 import { RepoCommit, type SpaceMetaArchive } from '@atproto/space';

@@ -1,5 +1,4 @@
-import { describe, it as test, beforeAll } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it as test, beforeAll, expect } from "bun:test";
 import { MST, Leaf, D1Blockstore } from '../src/lib/mst';
 import { CID } from 'multiformats/cid';
 import * as dagCbor from '@ipld/dag-cbor';

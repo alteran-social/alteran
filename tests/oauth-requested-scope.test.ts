@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { resolveRequestedScope } from '../src/lib/oauth/requested-scope';
 
 const CREATE = 'repo:academy.rawkode.tartan.signature?action=create';

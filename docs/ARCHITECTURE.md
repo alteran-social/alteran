@@ -496,7 +496,7 @@ Recommended flow:
 ```
 1. Push to main
    ↓
-2. Run tests (Deno test)
+2. Run tests (`bun run test`)
    ↓
 3. Build (Astro build)
    ↓

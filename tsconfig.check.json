@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [],
+  "files": [
+    ".astro/types.d.ts",
+    "index.d.ts",
+    "src/_worker.ts",
+    "src/worker/index.ts",
+    "types/worker.d.ts"
+  ]
+}

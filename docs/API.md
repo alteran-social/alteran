@@ -744,7 +744,7 @@ Validates operation shape (`type === "plc_operation"`), `services.atproto_pds` t
 Operators migrating an existing `did:plc` deployment can publish `#atproto_kem` with:
 
 ```bash
-deno run -A scripts/publish-kem-key.ts --pds https://your-pds.example.com --identifier user.example.com
+bun scripts/publish-kem-key.ts --pds https://your-pds.example.com --identifier user.example.com
 ```
 
 ### com.atproto.server.checkAccountStatus

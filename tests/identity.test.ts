@@ -7,8 +7,7 @@
  * - Handle update flow
  */
 
-import { describe, it as test } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it as test, expect } from "bun:test";
 import {
   isValidHandle,
   normalizeHandle,

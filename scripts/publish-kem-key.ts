@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run -A
+#!/usr/bin/env bun
 /**
  * Publish this PDS's configured `#atproto_kem` key to `plc.directory`.
  *
@@ -9,7 +9,7 @@
  *   4. Submit the signed operation via `com.atproto.identity.submitPlcOperation`
  *
  * Usage:
- *   deno run -A scripts/publish-kem-key.ts \
+ *   bun scripts/publish-kem-key.ts \
  *     --pds https://your-pds.example.com \
  *     --identifier user.example.com \
  *     [--password "$USER_PASSWORD"] \
@@ -73,53 +73,43 @@ function getStringArgument(
 }
 
 async function readLineFromStdin(): Promise<string> {
-  const buffer = new Uint8Array(4096);
-  const bytesRead = await Deno.stdin.read(buffer);
-  return new TextDecoder().decode(buffer.subarray(0, bytesRead ?? 0)).trim();
+  for await (const line of console) return line.trim();
+  return "";
 }
 
 async function readHiddenLineFromStdin(): Promise<string> {
   const bytes: number[] = [];
-  const singleByte = new Uint8Array(1);
-  const encoder = new TextEncoder();
-
-  while (true) {
-    const bytesRead = await Deno.stdin.read(singleByte);
-    if (bytesRead === null) break;
-    const value = singleByte[0];
-    if (value === 0x03) {
-      await Deno.stdout.write(encoder.encode("\n"));
-      Deno.exit(130);
+  for await (const chunk of process.stdin as AsyncIterable<Uint8Array>) {
+    for (const value of chunk) {
+      if (value === 0x03) {
+        process.stdout.write("\n");
+        process.exit(130);
+      }
+      if (value === 0x0d || value === 0x0a) {
+        return new TextDecoder().decode(new Uint8Array(bytes)).trim();
+      }
+      if (value === 0x7f || value === 0x08) {
+        bytes.pop();
+        continue;
+      }
+      bytes.push(value);
     }
-    if (value === 0x0d || value === 0x0a) break;
-    if (value === 0x7f || value === 0x08) {
-      bytes.pop();
-      continue;
-    }
-    bytes.push(value);
   }
-
   return new TextDecoder().decode(new Uint8Array(bytes)).trim();
 }
 
 async function promptPassword(label: string): Promise<string> {
-  const encoder = new TextEncoder();
-  await Deno.stdout.write(encoder.encode(`${label}: `));
-  try {
-    Deno.stdin.setRaw(true);
-  } catch {
-    // Non-TTY stdin falls back to standard line reading.
+  process.stdout.write(`${label}: `);
+  if (!process.stdin.isTTY) {
     return await readLineFromStdin();
   }
+  process.stdin.setRawMode(true);
   try {
     return await readHiddenLineFromStdin();
   } finally {
-    try {
-      Deno.stdin.setRaw(false);
-    } catch {
-      // Ignore raw-mode reset errors if stdin closed mid-read.
-    }
-    await Deno.stdout.write(encoder.encode("\n"));
+    process.stdin.setRawMode(false);
+    process.stdin.pause();
+    process.stdout.write("\n");
   }
 }
 
@@ -166,26 +156,26 @@ async function requestJson<T>(
 }
 
 async function main(): Promise<void> {
-  const parsed = parseCommandArguments(Deno.args);
-  const rawPdsUrl = getStringArgument(parsed, "pds", Deno.env.get("PDS_URL"));
+  const parsed = parseCommandArguments(process.argv.slice(2));
+  const rawPdsUrl = getStringArgument(parsed, "pds", process.env["PDS_URL"]);
   const identifier = getStringArgument(
     parsed,
     "identifier",
-    Deno.env.get("PDS_IDENTIFIER") ?? Deno.env.get("PDS_HANDLE"),
+    process.env["PDS_IDENTIFIER"] ?? process.env["PDS_HANDLE"],
   );
   let password = getStringArgument(
     parsed,
     "password",
-    Deno.env.get("PDS_PASSWORD") ?? Deno.env.get("USER_PASSWORD"),
+    process.env["PDS_PASSWORD"] ?? process.env["USER_PASSWORD"],
   );
-  const plcToken = getStringArgument(parsed, "token", Deno.env.get("PLC_TOKEN"));
+  const plcToken = getStringArgument(parsed, "token", process.env["PLC_TOKEN"]);
   const dryRun = parsed["dry-run"] === true;
 
   if (!rawPdsUrl || !identifier) {
     console.error(
-      "Usage: deno run -A scripts/publish-kem-key.ts --pds https://your-pds.example.com --identifier user.example.com [--password <pwd>] [--token <plc-token>] [--dry-run]",
+      "Usage: bun scripts/publish-kem-key.ts --pds https://your-pds.example.com --identifier user.example.com [--password <pwd>] [--token <plc-token>] [--dry-run]",
     );
-    Deno.exit(2);
+    process.exit(2);
   }
 
   const pdsUrl = rawPdsUrl.replace(/\/+$/, "");
@@ -194,7 +184,7 @@ async function main(): Promise<void> {
   }
   if (!password) {
     console.error("ERROR: password is required");
-    Deno.exit(2);
+    process.exit(2);
   }
 
   const session = await requestJson<SessionResponse>(
@@ -257,6 +247,6 @@ if (import.meta.main) {
   main().catch((error: unknown) => {
     const detail = error instanceof Error ? error.message : String(error);
     console.error(`ERROR: ${detail}`);
-    Deno.exit(1);
+    process.exit(1);
   });
 }

@@ -12,15 +12,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Setup Deno
-        uses: denoland/setup-deno@v2
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          deno-version: v2.x
-      - name: Install npm deps (via Deno nodeModulesDir)
-        run: deno install --allow-scripts
+          bun-version-file: package.json
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
       - name: Build
-        run: deno task build
+        run: bun run build
       - name: Tests
-        run: deno task test
+        run: bun run test
       - name: Typecheck
-        run: deno task check
+        run: bun run check

@@ -3,8 +3,7 @@
  * Tests for logging, metrics, tracing, and monitoring
  */
 
-import { describe, it as test, beforeEach } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it as test, beforeEach, expect } from "bun:test";
 
 describe('Observability', () => {
   describe('Structured Logging', () => {

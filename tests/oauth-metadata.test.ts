@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv } from './helpers/env';

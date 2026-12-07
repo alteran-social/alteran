@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run -A
+#!/usr/bin/env bun
 /**
  * Repair drift between the `record` table and the MST by replaying every
  * orphaned record (present in `record`, absent in MST) back through the
@@ -11,7 +11,7 @@
  *
  * Run from the rawkode.dev (or wherever your wrangler.jsonc + env.cue live):
  *
- *   cuenv -e production exec deno run -A \
+ *   cuenv -e production exec bun \
  *     /Users/rawkode/Code/src/github.com/alteran-social/alteran/scripts/repair-mst-from-record-table.ts \
  *     --binding rawkode-dev-pds \
  *     --identifier rawkode.dev \
@@ -53,7 +53,7 @@ type Args = {
 };
 
 function parseArgs(): Args {
-  const args = Deno.args;
+  const args = process.argv.slice(2);
   const get = (name: string): string | undefined => {
     const index = args.findIndex((a) => a === name || a.startsWith(`${name}=`));
     if (index === -1) return undefined;
@@ -61,12 +61,12 @@ function parseArgs(): Args {
     if (value.includes('=')) return value.split('=').slice(1).join('=');
     return args[index + 1];
   };
-  const env = Deno.env;
-  const hostname = env.get('PDS_HOSTNAME');
+  const env = process.env;
+  const hostname = env.PDS_HOSTNAME;
   return {
     endpoint: get('--endpoint') ?? (hostname ? `https://${hostname}` : 'https://rawkode.dev'),
-    identifier: get('--identifier') ?? env.get('PDS_HANDLE') ?? '',
-    password: get('--password') ?? env.get('USER_PASSWORD') ?? '',
+    identifier: get('--identifier') ?? env.PDS_HANDLE ?? '',
+    password: get('--password') ?? env.USER_PASSWORD ?? '',
     collection: get('--collection') ?? 'app.bsky.graph.follow',
     binding: get('--binding') ?? 'alteran',
     remote: !args.includes('--local'),
@@ -80,11 +80,13 @@ function parseArgs(): Args {
 type D1Row = Record<string, unknown>;
 
 async function d1Query(binding: string, remote: boolean, sql: string): Promise<D1Row[]> {
-  const command = new Deno.Command('deno', {
-    args: [
-      'run',
-      '-A',
-      'npm:wrangler@4.91.0',
+  // These scripts run from the deploying site's directory, so wrangler is
+  // pinned here rather than resolved from that project's node_modules.
+  const wrangler = Bun.spawn(
+    [
+      process.execPath,
+      'x',
+      'wrangler@4.91.0',
       'd1',
       'execute',
       binding,
@@ -93,14 +95,15 @@ async function d1Query(binding: string, remote: boolean, sql: string): Promise<D
       '--command',
       sql,
     ],
-    stdout: 'piped',
-    stderr: 'piped',
-  });
-  const result = await command.output();
-  const stdout = new TextDecoder().decode(result.stdout);
-  if (!result.success) {
-    const stderr = new TextDecoder().decode(result.stderr);
-    throw new Error(`wrangler d1 execute failed (exit ${result.code}). stderr:\n${stderr}\nstdout:\n${stdout}`);
+    { stdout: 'pipe', stderr: 'pipe' },
+  );
+  const [exitCode, stdout, stderr] = await Promise.all([
+    wrangler.exited,
+    new Response(wrangler.stdout).text(),
+    new Response(wrangler.stderr).text(),
+  ]);
+  if (exitCode !== 0) {
+    throw new Error(`wrangler d1 execute failed (exit ${exitCode}). stderr:\n${stderr}\nstdout:\n${stdout}`);
   }
   const parsed = JSON.parse(stdout);
   const entry = Array.isArray(parsed) ? parsed[0] : parsed;
@@ -385,6 +388,6 @@ async function main() {
 if (import.meta.main) {
   main().catch((error) => {
     console.error('[FATAL]', error);
-    Deno.exit(1);
+    process.exit(1);
   });
 }

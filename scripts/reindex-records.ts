@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run -A
+#!/usr/bin/env bun
 /**
  * Re-index records from imported repository blocks
  *
@@ -30,7 +30,7 @@ async function reindexRecords() {
   } as Env;
 
   if (!env.ALTERAN_DB) {
-    console.error('[ERROR] D1 database not available. Run with: npx wrangler d1 execute alteran --remote --file=<(bun run scripts/reindex-records.ts)');
+    console.error('[ERROR] D1 database not available. Run with: bunx wrangler d1 execute alteran --remote --file=<(bun run scripts/reindex-records.ts)');
     process.exit(1);
   }
 

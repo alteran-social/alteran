@@ -1,8 +1,9 @@
 import { Miniflare } from "miniflare";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { D1Database } from "@cloudflare/workers-types";
+import type { D1Database, R2Bucket } from "@cloudflare/workers-types";
 import type { Env } from "../../src/env";
+import { withLocalBodies } from "./local-r2";
 
 const MIGRATIONS_DIR = join(import.meta.dirname, "..", "..", "migrations");
 
@@ -102,9 +103,15 @@ async function applyMigrations(database: D1Database): Promise<void> {
 // Miniflare spawns a workerd subprocess; the bindings returned by
 // getD1Database/getR2Bucket are HTTP-backed proxies. If the Miniflare instance
 // is garbage collected, the subprocess is killed and the bindings start
-// throwing ConnectionRefused mid-test. Retain every instance for the lifetime
-// of the test process to prevent that.
+// throwing ConnectionRefused mid-test. Retain every instance until the test
+// file finishes; tests/setup.ts disposes them so workerd processes do not
+// accumulate across files (each holds ~50 MB).
 const retainedMiniflare: Miniflare[] = [];
+
+export async function disposeTestEnvironments(): Promise<void> {
+  const instances = retainedMiniflare.splice(0);
+  await Promise.all(instances.map((instance) => instance.dispose()));
+}
 
 export async function makeEnv(overrides: Partial<Env> = {}): Promise<Env> {
   const mf = new Miniflare({
@@ -127,7 +134,9 @@ export async function makeEnv(overrides: Partial<Env> = {}): Promise<Env> {
   retainedMiniflare.push(mf);
   await mf.ready;
   const ALTERAN_DB = (await mf.getD1Database("DB")) as unknown as D1Database;
-  const ALTERAN_BLOBS = await mf.getR2Bucket("BLOBS");
+  const ALTERAN_BLOBS = withLocalBodies(
+    (await mf.getR2Bucket("BLOBS")) as unknown as R2Bucket,
+  );
   await applyMigrations(ALTERAN_DB);
   return {
     ALTERAN_DB,

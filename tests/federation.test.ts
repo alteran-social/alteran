@@ -7,8 +7,7 @@
  * - Commit signature validation
  */
 
-import { describe, it as test } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it as test, expect } from "bun:test";
 
 describe('Federation Tests', () => {
   test('Sync getRepo between instances', async () => {

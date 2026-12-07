@@ -1,5 +1,4 @@
-import { beforeAll, describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { beforeAll, describe, it, expect } from "bun:test";
 import { parseCid } from "@atproto/lex-data";
 import { type DidString, SpaceRef, type SpaceRefString } from "@atproto/syntax";
 import type { D1Database, D1PreparedStatement, R2Bucket, R2Object, R2PutOptions } from "@cloudflare/workers-types";

@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { consentPermissions, describeConsentPermission } from '../src/lib/oauth/consent-scopes';
 
 function describeScope(scope: string): string[] {

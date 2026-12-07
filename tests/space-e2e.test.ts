@@ -1,5 +1,4 @@
-import { afterAll, beforeAll, describe, it } from './helpers/bdd';
-import { expect } from '@std/expect';
+import { afterAll, beforeAll, describe, it, expect } from "bun:test";
 import { P256Keypair } from '@atproto/crypto';
 import { parseCid } from '@atproto/lex-data';
 import {

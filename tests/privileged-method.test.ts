@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { isChatMethod, isPrivilegedMethod } from "../src/lib/privileged-method";
 
 describe("isPrivilegedMethod", () => {

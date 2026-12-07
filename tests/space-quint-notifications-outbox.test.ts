@@ -1,5 +1,4 @@
-import { afterAll, beforeAll, describe, it } from './helpers/bdd';
-import { expect } from '@std/expect';
+import { afterAll, beforeAll, describe, it, expect } from "bun:test";
 import { SpaceRef } from '@atproto/syntax';
 import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import { setAccountState } from '../src/db/dal';

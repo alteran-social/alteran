@@ -3,8 +3,7 @@
  * Tests for com.atproto.repo.importRepo endpoint
  */
 
-import { describe, it as test, beforeEach } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it as test, beforeEach, expect } from "bun:test";
 import { CID } from 'multiformats/cid';
 import * as dagCbor from '@ipld/dag-cbor';
 import { sha256 } from 'multiformats/hashes/sha2';

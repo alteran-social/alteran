@@ -7,8 +7,7 @@
  * - Protocol version compatibility
  */
 
-import { describe, it as test } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it as test, expect } from "bun:test";
 
 describe('Lexicon Compliance', () => {
   test('XRPC inputs match lexicon schemas', async () => {

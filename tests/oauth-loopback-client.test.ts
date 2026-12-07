@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { isLoopbackClientId, resolveLoopbackClient } from '../src/lib/oauth/loopback-client';
 
 function metadataFor(clientId: string) {

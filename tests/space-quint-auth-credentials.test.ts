@@ -5,7 +5,7 @@ import {
   createSpaceSigHeaders, parseSpaceToken,
 } from '@atproto/space';
 import { type DidString, type NsidString, SpaceRef, type SpaceRefString, type UriString } from '@atproto/syntax';
-import { expect } from '@std/expect';
+import { expect, describe, it } from "bun:test";
 import type { APIContext } from 'astro';
 import { type KeyLike, SignJWT, exportJWK, generateKeyPair } from 'jose';
 import { setAccountState } from '../src/db/dal';
@@ -38,7 +38,6 @@ import { getSyncerNotifyRegistration } from '../src/services/space/notifications
 import {
   MANAGED_SPACE_POLICY_TYPE, MEMBER_SPACE_POLICY_TYPE, PERSONAL_SPACE_POLICY_TYPE,
 } from '../src/services/space/policies/policy';
-import { describe, it } from './helpers/bdd';
 import { makeEnv } from './helpers/env';
 import { createVirtualClock, resetSpaceTables, type VirtualClock } from './helpers/quint-harness';
 import {

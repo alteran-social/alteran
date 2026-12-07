@@ -3,7 +3,7 @@ import {
   COMMIT_MAC_PROFILE, RECORD_MAC_PROFILE, createSpaceSigHeaders, encapsulate, formatMacRequest,
 } from '@atproto/space';
 import { type DidString, type NsidString, SpaceRef, type SpaceRefString, type UriString } from '@atproto/syntax';
-import { expect } from '@std/expect';
+import { expect, describe, it } from "bun:test";
 import type { APIContext } from 'astro';
 import { createOAuthSession } from '../src/db/account';
 import { setAccountState } from '../src/db/dal';
@@ -47,7 +47,6 @@ import {
 import { applySpaceWrites } from '../src/services/space/records/store';
 import { prepareSpaceCreate } from '../src/services/space/records/validation';
 import { nextSpaceTid } from '../src/services/space/writers/tid';
-import { describe, it } from './helpers/bdd';
 import { makeEnv } from './helpers/env';
 import { makeDpopKey, signResourceDpop } from './helpers/oauth';
 import { createVirtualClock, resetSpaceTables } from './helpers/quint-harness';

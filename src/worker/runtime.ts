@@ -105,7 +105,7 @@ export function createPdsFetchHandler(): PdsFetchHandler {
             proxyRequest as unknown as Parameters<typeof stub.fetch>[0],
           );
           // Pass through JSON
-          const headers = new Headers(response.headers);
+          const headers = new Headers(response.headers as unknown as HeadersInit);
           headers.set('Content-Type', 'application/json');
           return new Response(await response.text(), { status: response.status, headers }) as unknown as WorkersResponse;
         } catch (error) {

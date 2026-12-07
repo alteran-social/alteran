@@ -1,5 +1,4 @@
-import { beforeEach, describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { beforeEach, describe, it, expect } from "bun:test";
 import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { toBase64 } from "@atproto/lex-data";
 import { CLIENT_ATTESTATION_TYP, parseSpaceToken } from "@atproto/space";

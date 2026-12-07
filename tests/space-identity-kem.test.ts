@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { formatMultikey, P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import type { APIContext } from "astro";
 import type { DurableObjectNamespace } from "@cloudflare/workers-types";

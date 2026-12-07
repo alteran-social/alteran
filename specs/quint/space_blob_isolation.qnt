@@ -60,7 +60,7 @@ module space_blob_isolation {
   var b1EverLiveSinceLinked: bool
   var b2EverLiveSinceLinked: bool
   var unauthorizedCrossSpaceLink: bool
-  // Write-only observer decoded by Deno MBT replay.
+  // Write-only observer decoded by the MBT replay harness.
   var lastStep: StepLog
 
   // Derived Set views of blob_usage and space_record_blob.

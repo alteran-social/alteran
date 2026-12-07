@@ -1,5 +1,4 @@
-import { describe, it } from './helpers/bdd';
-import { expect } from '@std/expect';
+import { describe, it, expect } from "bun:test";
 import { toBase64 } from '@atproto/lex-data';
 import { SpaceRef, type SpaceRefString } from '@atproto/syntax';
 import type { ScheduledController } from '@cloudflare/workers-types';

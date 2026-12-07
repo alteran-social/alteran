@@ -1,5 +1,4 @@
-import { describe, it, beforeEach } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, beforeEach, expect } from "bun:test";
 import { __testHooks } from '../src/lib/appview/did-resolver';
 
 describe('didDocumentCache', () => {

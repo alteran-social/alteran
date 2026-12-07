@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { makeEnv } from './helpers/env';
 import { mockClientMetadata } from './helpers/oauth';
 import { loadPar, savePar, consumeCode, saveCode } from '../src/lib/oauth/store';

@@ -1,12 +1,12 @@
-#!/usr/bin/env -S npx tsx
+#!/usr/bin/env bun
 /**
  * Diagnostic script to verify that the REPO_SIGNING_KEY matches the DID document's atproto key.
  * 
  * Usage:
- *   REPO_SIGNING_KEY=<your-key> npx tsx scripts/verify-signing-key.ts
+ *   REPO_SIGNING_KEY=<your-key> bun scripts/verify-signing-key.ts
  *   
  * Or with wrangler secrets:
- *   npx wrangler secret list  # to see available secrets
+ *   bunx wrangler secret list  # to see available secrets
  */
 
 import { Secp256k1Keypair } from '@atproto/crypto';
@@ -44,7 +44,7 @@ async function main() {
   if (!signingKey) {
     console.error('\nREPO_SIGNING_KEY environment variable not set.');
     console.log('\nTo test, run with:');
-    console.log('  REPO_SIGNING_KEY=<your-64-char-hex-key> npx tsx scripts/verify-signing-key.ts');
+    console.log('  REPO_SIGNING_KEY=<your-64-char-hex-key> bun scripts/verify-signing-key.ts');
     console.log('\nOr check your Cloudflare wrangler secrets.');
     process.exit(1);
   }

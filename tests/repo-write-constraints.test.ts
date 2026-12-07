@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { lexicons } from '@atproto/api';
 import { enforceRepoWriteLexiconConstraints } from '../src/lib/repo-write-blob-constraints';
 import { validateRawRecord } from '../src/lib/repo-write-data';

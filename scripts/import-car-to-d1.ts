@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run -A
+#!/usr/bin/env bun
 /**
  * Import CAR file directly into D1 database
  * This bypasses Workers CPU limits by running locally

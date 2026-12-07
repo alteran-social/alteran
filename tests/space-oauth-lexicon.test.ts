@@ -1,5 +1,4 @@
-import { describe, it } from './helpers/bdd';
-import { expect } from '@std/expect';
+import { describe, it, expect } from "bun:test";
 import { Secp256k1Keypair } from '@atproto/crypto';
 import * as dagCbor from '@ipld/dag-cbor';
 import { makeEnv } from './helpers/env';

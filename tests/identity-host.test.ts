@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { makeEnv } from './helpers/env';
 import { GET as atprotoDid } from '../src/entrypoints/well-known/atproto-did';
 import { GET as didJson } from '../src/entrypoints/well-known/did.json.ts';

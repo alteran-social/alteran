@@ -7,8 +7,7 @@
  * - Cold start time < 100ms
  */
 
-import { describe, it as test } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it as test, expect } from "bun:test";
 import { StreamingCarEncoder, estimateBlockMemory } from '../src/lib/streaming-car';
 import { CID } from 'multiformats/cid';
 import * as dagCbor from '@ipld/dag-cbor';

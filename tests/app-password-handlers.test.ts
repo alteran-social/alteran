@@ -1,5 +1,4 @@
-import { describe, it, beforeEach } from './helpers/bdd.ts';
-import { expect } from '@std/expect';
+import { describe, it, beforeEach, expect } from "bun:test";
 import { POST as createHandler } from '../src/pages/xrpc/com.atproto.server.createAppPassword.ts';
 import { GET as listHandler } from '../src/pages/xrpc/com.atproto.server.listAppPasswords.ts';
 import { POST as revokeHandler } from '../src/pages/xrpc/com.atproto.server.revokeAppPassword.ts';

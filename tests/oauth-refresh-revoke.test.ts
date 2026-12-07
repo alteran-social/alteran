@@ -1,5 +1,4 @@
-import { describe, it } from "./helpers/bdd";
-import { expect } from "@std/expect";
+import { describe, it, expect } from "bun:test";
 import { makeEnv } from './helpers/env';
 import { makeDpopKey, mockClientMetadata, signAuthzDpop, signDpopProof, signResourceDpop } from './helpers/oauth';
 import { createOAuthSession, getOAuthSession, getRefreshToken, storeRefreshToken } from '../src/db/account';
