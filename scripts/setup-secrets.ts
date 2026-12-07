@@ -148,7 +148,7 @@ async function main(): Promise<void> {
   console.log("\nDone. Next steps:");
   console.log("- Apply D1 migrations: bun run db:apply");
   console.log("- Publish #atproto_kem to PLC (if did:plc): bun scripts/publish-kem-key.ts --pds https://<your-host> --identifier <your-handle>");
-  console.log(`- Deploy: bun run deploy${environmentFlag}`);
+  console.log(`- Deploy: bun run build && bunx wrangler deploy${environmentFlag}`);
 }
 
 if (import.meta.main) {

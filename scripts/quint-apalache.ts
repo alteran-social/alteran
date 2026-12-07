@@ -151,7 +151,9 @@ async function drainStreamToRingBuffer(
   stream: ReadableStream<Uint8Array>,
   targetLines: string[],
 ): Promise<void> {
-  const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+  // TextDecoderStream is typed against BufferSource; the child pipe yields Uint8Array.
+  const decoder = new TextDecoderStream() as unknown as ReadableWritablePair<string, Uint8Array>;
+  const reader = stream.pipeThrough(decoder).getReader();
   let remainder = "";
   try {
     while (true) {

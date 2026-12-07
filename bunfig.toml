@@ -1,4 +1,3 @@
 [test]
 root = "./tests"
 preload = ["./tests/setup.ts"]
-pathIgnorePatterns = ["atproto/**", "social-app/**", "atproto-website/**"]

@@ -126,6 +126,11 @@ export async function startAstroDev(
     stderr.push(data.toString());
   });
 
+  let spawnError: Error | null = null;
+  childProcess.once('error', (error) => {
+    spawnError = error;
+  });
+
   let exited = false;
   let exitCode: number | null = null;
   let exitSignal: NodeJS.Signals | null = null;
@@ -153,6 +158,9 @@ export async function startAstroDev(
   const startedAt = Date.now();
   const deadline = startedAt + readyTimeoutMs;
   while (Date.now() < deadline) {
+    if (spawnError !== null) {
+      throw fail(`spawn:${(spawnError as Error).message}`);
+    }
     if (exited) {
       throw fail(`exit:${exitCode ?? exitSignal ?? 'unknown'}`);
     }

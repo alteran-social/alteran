@@ -42,6 +42,9 @@ describeApp('app basics', () => {
     app = spawn('node', ['./node_modules/astro/bin/astro.mjs', 'dev', '--port', String(port)], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    app.once('error', (error: Error) => {
+      serverLogs.push(`failed to start node: ${error.message}`);
+    });
     app.stdout?.on('data', (data: Buffer) => {
       serverLogs.push(data.toString());
     });

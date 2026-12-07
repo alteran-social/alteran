@@ -4,14 +4,16 @@ import type { R2Bucket, R2GetOptions, R2ObjectBody } from "@cloudflare/workers-t
 // throws DataCloneError when application code reads them chunk by chunk, so
 // the harness buffers each body once and hands back a locally owned stream.
 // Production code reads real R2 streams inside workerd and never sees this.
+const STREAM_CHUNK_BYTES = 64 * 1024;
+
 export function withLocalBodies(bucket: R2Bucket): R2Bucket {
   return new Proxy(bucket, {
     get(target, property) {
       if (property === "get") {
         // Forward only the arguments the caller passed: Miniflare serialises
         // the argument list, and an explicit `undefined` fails to clone.
-        return async (...args: [string, R2GetOptions?]) => {
-          const object = await target.get(...args);
+        return async (...argumentsList: [string, R2GetOptions?]) => {
+          const object = await target.get(...argumentsList);
           // A failed `onlyIf` precondition returns metadata without a body.
           // Probe with property access: the `in` operator on a Miniflare
           // object reads the body and breaks the later arrayBuffer() call.
@@ -38,15 +40,20 @@ function bufferedObject(object: R2ObjectBody, bytes: Uint8Array): R2ObjectBody {
     return bytes;
   };
   let body: ReadableStream<Uint8Array> | undefined;
+  let remaining: Uint8Array | undefined;
   const local: Record<PropertyKey, unknown> = {
     get body() {
       // highWaterMark 0 defers pull() until a reader asks, so merely
-      // touching `body` does not consume it.
+      // touching `body` does not consume it. The bytes are re-chunked so
+      // multi-chunk and mid-stream abort paths still run.
       body ??= new ReadableStream<Uint8Array>(
         {
           pull(controller) {
-            controller.enqueue(consume());
-            controller.close();
+            remaining ??= consume();
+            const chunk = remaining.subarray(0, STREAM_CHUNK_BYTES);
+            remaining = remaining.subarray(chunk.byteLength);
+            if (chunk.byteLength > 0) controller.enqueue(chunk.slice());
+            if (remaining.byteLength === 0) controller.close();
           },
         },
         { highWaterMark: 0 },
@@ -64,7 +71,7 @@ function bufferedObject(object: R2ObjectBody, bytes: Uint8Array): R2ObjectBody {
   };
   return new Proxy(object, {
     get(target, property) {
-      if (property in local) return local[property];
+      if (Object.hasOwn(local, property)) return local[property];
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;
     },

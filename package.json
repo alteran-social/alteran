@@ -31,7 +31,7 @@
     "preview": "astro preview",
     "deploy": "bun run build && wrangler deploy --env production",
     "test": "bun test --isolate --no-env-file --timeout 120000",
-    "test:oauth": "bun test --isolate --no-env-file --timeout 120000 oauth- resource-auth",
+    "test:oauth": "bun test --isolate --no-env-file --timeout 120000 tests/oauth- tests/resource-auth",
     "check": "astro sync && tsc --noEmit -p tsconfig.check.json",
     "db:generate": "drizzle-kit generate",
     "db:apply": "wrangler d1 migrations apply alteran",

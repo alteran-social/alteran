@@ -315,12 +315,11 @@ export function spaceJsonResponse(
   });
 }
 
-export async function buildAbortableR2ResponseBody(
-  object: { readonly body: unknown },
+export function buildAbortableR2ResponseBody(
+  source: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-): Promise<BodyInit> {
+): ReadableStream<Uint8Array> {
   signal.throwIfAborted();
-  const source = object.body as ReadableStream<Uint8Array>;
   const reader = source.getReader();
   return new ReadableStream<Uint8Array>({
     start(controller) {

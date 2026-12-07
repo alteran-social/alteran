@@ -145,6 +145,7 @@ A single-user ATProto Personal Data Server on Cloudflare Workers, packaged as an
 
 - **TypeScript 5** (strict)
 - **Bun** as the package manager, script runner, and test runner
+- **Node.js 22.12+** on `PATH`: Astro, Wrangler and Quint run under Node through their `#!/usr/bin/env node` shebangs, which `bun run` honours
 - **Astro 5** with `@astrojs/cloudflare`
 - **Hono 4** for XRPC routing
 - **Drizzle ORM** over **Cloudflare D1**
@@ -159,7 +160,7 @@ A single-user ATProto Personal Data Server on Cloudflare Workers, packaged as an
 - `src/db/` — Drizzle schema and generated migrations.
 - `src/worker/` — Worker entry runtime and the `Sequencer` Durable Object.
 - `src/middleware.ts` — CORS and request logging.
-- `tests/` — `@std/testing/bdd` files.
+- `tests/` — `bun:test` files.
 - `scripts/` — One-off operational scripts (run with `bun scripts/<name>.ts`).
 
 ### Commands

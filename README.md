@@ -80,7 +80,7 @@ When the retry queues are idle, `scheduled()` performs a single indexed read and
 
 Helpers like `onRequest`, `seed`, and `validateConfigOrThrow` are also exported from `@alteran-social/astro/worker` if you need to build more advanced wrappers (for example, to add request instrumentation before delegating to the PDS handler).
 
-To install dependencies:
+To work on Alteran itself you need [Bun](https://bun.sh) (the version in `package.json`'s `packageManager`) and Node.js 22.12 or newer, which Astro, Wrangler and Quint run under. To install dependencies:
 
 ```bash
 bun install

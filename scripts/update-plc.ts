@@ -38,40 +38,55 @@ function parseArgs(argv: string[]): Args {
   return out
 }
 
-async function readLine(): Promise<string> {
-  for await (const line of console) return line.trim()
-  return ''
+// One iterator serves every prompt: ending a `for await` over stdin
+// destroys the stream, so later prompts would fail.
+let standardInput: AsyncIterator<Uint8Array> | undefined
+let pendingInput: number[] = []
+
+async function readInputByte(): Promise<number | null> {
+  standardInput ??= (process.stdin as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
+  while (pendingInput.length === 0) {
+    const next = await standardInput.next()
+    if (next.done) return null
+    pendingInput = Array.from(next.value)
+  }
+  return pendingInput.shift() ?? null
 }
 
-async function readLineRaw(): Promise<string> {
+async function readLine(hidden: boolean): Promise<string> {
   const chunks: number[] = []
-  for await (const chunk of process.stdin as AsyncIterable<Uint8Array>) {
-    for (const b of chunk) {
-      if (b === 0x03) {
-        process.stdout.write('\n')
-        process.exit(130)
-      }
-      if (b === 0x0d || b === 0x0a) return new TextDecoder().decode(new Uint8Array(chunks)).trim()
-      if (b === 0x7f || b === 0x08) {
-        if (chunks.length > 0) chunks.pop()
-        continue
-      }
-      chunks.push(b)
+  while (true) {
+    const b = await readInputByte()
+    if (b === null) break
+    if (hidden && b === 0x03) {
+      process.stdout.write('\n')
+      process.exit(130)
     }
+    if (b === 0x0d || b === 0x0a) break
+    if (hidden && (b === 0x7f || b === 0x08)) {
+      if (chunks.length > 0) chunks.pop()
+      continue
+    }
+    chunks.push(b)
   }
   return new TextDecoder().decode(new Uint8Array(chunks)).trim()
 }
 
 async function prompt(label: string, hidden = false): Promise<string> {
   process.stdout.write(label + ': ')
-  if (!hidden || !process.stdin.isTTY) return await readLine()
-  process.stdin.setRawMode(true)
+  const raw = hidden && process.stdin.isTTY
+  if (raw) process.stdin.setRawMode(true)
   try {
-    return await readLineRaw()
+    return await readLine(raw)
   } finally {
-    process.stdin.setRawMode(false)
+    if (raw) {
+      process.stdin.setRawMode(false)
+      process.stdout.write('\n')
+    }
+    // Released between prompts so stdin does not keep the process alive;
+    // the next read resumes it.
     process.stdin.pause()
-    process.stdout.write('\n')
+    if (process.stdin.isTTY) process.stdin.unref()
   }
 }
 

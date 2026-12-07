@@ -72,44 +72,55 @@ function getStringArgument(
   return (environmentFallback ?? "").trim();
 }
 
-async function readLineFromStdin(): Promise<string> {
-  for await (const line of console) return line.trim();
-  return "";
+// One iterator serves every read: ending a `for await` over stdin destroys
+// the stream, so any later prompt would fail.
+let standardInput: AsyncIterator<Uint8Array> | undefined;
+let pendingInput: number[] = [];
+
+async function readInputByte(): Promise<number | null> {
+  standardInput ??= (process.stdin as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+  while (pendingInput.length === 0) {
+    const next = await standardInput.next();
+    if (next.done) return null;
+    pendingInput = Array.from(next.value);
+  }
+  return pendingInput.shift() ?? null;
 }
 
-async function readHiddenLineFromStdin(): Promise<string> {
+async function readLine(hidden: boolean): Promise<string> {
   const bytes: number[] = [];
-  for await (const chunk of process.stdin as AsyncIterable<Uint8Array>) {
-    for (const value of chunk) {
-      if (value === 0x03) {
-        process.stdout.write("\n");
-        process.exit(130);
-      }
-      if (value === 0x0d || value === 0x0a) {
-        return new TextDecoder().decode(new Uint8Array(bytes)).trim();
-      }
-      if (value === 0x7f || value === 0x08) {
-        bytes.pop();
-        continue;
-      }
-      bytes.push(value);
+  while (true) {
+    const value = await readInputByte();
+    if (value === null) break;
+    if (hidden && value === 0x03) {
+      process.stdout.write("\n");
+      process.exit(130);
     }
+    if (value === 0x0d || value === 0x0a) break;
+    if (hidden && (value === 0x7f || value === 0x08)) {
+      bytes.pop();
+      continue;
+    }
+    bytes.push(value);
   }
   return new TextDecoder().decode(new Uint8Array(bytes)).trim();
 }
 
 async function promptPassword(label: string): Promise<string> {
   process.stdout.write(`${label}: `);
-  if (!process.stdin.isTTY) {
-    return await readLineFromStdin();
-  }
-  process.stdin.setRawMode(true);
+  const raw = process.stdin.isTTY;
+  if (raw) process.stdin.setRawMode(true);
   try {
-    return await readHiddenLineFromStdin();
+    return await readLine(raw);
   } finally {
-    process.stdin.setRawMode(false);
+    if (raw) {
+      process.stdin.setRawMode(false);
+      process.stdout.write("\n");
+    }
+    // Released after the prompt so stdin does not keep the process alive;
+    // a later read resumes it.
     process.stdin.pause();
-    process.stdout.write("\n");
+    if (raw) process.stdin.unref();
   }
 }
 
