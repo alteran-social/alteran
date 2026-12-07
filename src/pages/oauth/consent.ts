@@ -33,10 +33,32 @@ import { getRuntimeString } from '../../lib/secrets';
 
 export const prerender = false;
 
+function consentContentSecurityPolicy(formActionSources: string): string {
+  return `default-src 'none'; style-src 'unsafe-inline'; form-action ${formActionSources}; frame-ancestors 'none'`;
+}
+
+// Browsers apply `form-action` to the redirects that follow a form
+// submission, so the consent form must also allow the client's redirect_uri
+// or approving (and denying) is blocked after the code has been issued.
+function redirectUriSource(redirectUri: string): string | null {
+  try {
+    const url = new URL(redirectUri);
+    if (url.protocol === 'https:' || url.protocol === 'http:') return url.origin;
+    return /^[a-z][a-z0-9+.-]*:$/.test(url.protocol) ? url.protocol : null;
+  } catch {
+    // PAR validated the redirect_uri; an unparsable one only loses the source.
+    return null;
+  }
+}
+
+function consentPageContentSecurityPolicy(redirectUri: string): string {
+  const source = redirectUriSource(redirectUri);
+  return consentContentSecurityPolicy(source ? `'self' ${source}` : "'self'");
+}
+
 const CONSENT_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'X-Frame-Options': 'DENY',
-  'Content-Security-Policy':
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+  'Content-Security-Policy': consentContentSecurityPolicy("'self'"),
   // Not `no-referrer`: under that policy browsers send `Origin: null` with the
   // consent form's POST, which fails every same-origin check (ours and
   // Astro's). `same-origin` still keeps the referrer from the client.
@@ -46,7 +68,8 @@ const CONSENT_SECURITY_HEADERS: Readonly<Record<string, string>> = {
 function withHeaders(response: Response, extra: Readonly<Record<string, string>>, cookie?: string | null): Response {
   const headers = new Headers(response.headers);
   for (const [headerName, headerValue] of Object.entries(extra)) {
-    headers.set(headerName, headerValue);
+    // The consent page sets its own CSP naming the client's redirect origin.
+    if (!headers.has(headerName)) headers.set(headerName, headerValue);
   }
   if (cookie) headers.append('Set-Cookie', cookie);
   return new Response(response.body, {
@@ -165,6 +188,7 @@ async function renderConsentResponse(input: ConsentPageInput): Promise<Response>
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
+      'Content-Security-Policy': consentPageContentSecurityPolicy(par.redirect_uri),
     },
   });
 }

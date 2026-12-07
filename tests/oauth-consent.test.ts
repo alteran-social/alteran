@@ -143,12 +143,28 @@ describe('OAuth single-user consent', () => {
       const res = await consentGet({ locals: { env }, request: new Request(`https://pds.example/oauth/consent?request_uri=${encodeURIComponent(requestUri)}`) } as any);
       expect(res.headers.get('X-Frame-Options')).toBe('DENY');
       expect(res.headers.get('Content-Security-Policy')).toBe(
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://client.example; frame-ancestors 'none'",
       );
       expect(res.headers.get('Referrer-Policy')).toBe('same-origin');
       const html = await res.text();
       expect(html).toContain('name="password" type="password" autocomplete="current-password" required');
       expect(html).toContain('name="decision" value="deny" type="submit" formnovalidate');
+    } finally {
+      restore();
+    }
+  });
+
+  it('lets the consent form redirect to loopback and custom-scheme redirect URIs', async () => {
+    const restore = mockClientMetadata(clientId);
+    try {
+      const env = await makeEnv();
+      await seedPar(env, 'loopback', { redirect_uri: 'http://127.0.0.1:46105/callback' });
+      const loopback = await consentGet({ locals: { env }, request: new Request(`https://pds.example/oauth/consent?request_uri=${encodeURIComponent('urn:ietf:params:oauth:request_uri:loopback')}`) } as any);
+      expect(loopback.headers.get('Content-Security-Policy')).toContain("form-action 'self' http://127.0.0.1:46105;");
+
+      await seedPar(env, 'native', { redirect_uri: 'com.example.app:/callback' });
+      const native = await consentGet({ locals: { env }, request: new Request(`https://pds.example/oauth/consent?request_uri=${encodeURIComponent('urn:ietf:params:oauth:request_uri:native')}`) } as any);
+      expect(native.headers.get('Content-Security-Policy')).toContain("form-action 'self' com.example.app:;");
     } finally {
       restore();
     }
