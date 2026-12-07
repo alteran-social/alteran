@@ -22,7 +22,11 @@ import {
   type SignedInAccount,
 } from '../../lib/oauth/browser-session';
 import { resolveClientMetadata } from '../../lib/oauth/clients';
-import { describeConsentPermission, resolveConsentPermissions } from '../../lib/oauth/consent-scopes';
+import {
+  describeConsentPermission,
+  resolveConsentPermissions,
+  type ResolvedConsentPermissions,
+} from '../../lib/oauth/consent-scopes';
 import { isLexiconResolutionError } from '../../lib/oauth/lexicon-resolver';
 import { isLoopbackClientId } from '../../lib/oauth/loopback-client';
 import { getRuntimeString } from '../../lib/secrets';
@@ -88,7 +92,7 @@ async function renderConsentResponse(input: ConsentPageInput): Promise<Response>
   const configuredDid = (await getRuntimeString(env, 'PDS_DID', '')) ?? '';
   const configuredHandle = (await getRuntimeString(env, 'PDS_HANDLE', '')) ?? '';
 
-  let resolvedConsent;
+  let resolvedConsent: ResolvedConsentPermissions;
   try {
     resolvedConsent = await resolveConsentPermissions(env, par.scope, {
       acceptLanguage: request.headers.get('accept-language'),
@@ -253,6 +257,13 @@ async function handleConsentPost({ locals, request }: APIContext): Promise<PostO
   let account = await signedInAccount(env, request, par);
   let cookie: string | null = null;
   if (!account) {
+    const password = form.get('password') || '';
+    if (!password) {
+      // The page was shown signed in but the session has since ended (expired,
+      // signed out elsewhere, password changed): ask for the password without
+      // spending a lockout attempt on a guess nobody made.
+      return { response: await renderConsentResponse({ env, request, id, requestUri, par, passwordError: 'Enter your password to continue.' }) };
+    }
     const lockout = await checkConsentPasswordLockout(env, request);
     if (lockout) return { response: lockout };
     const reservedAttempt = await reserveConsentPasswordAttempt(env, request);
@@ -261,7 +272,7 @@ async function handleConsentPost({ locals, request }: APIContext): Promise<PostO
       return { response: reservedAttempt };
     }
 
-    account = await authenticateSingleUserPassword(env, form.get('password') || '');
+    account = await authenticateSingleUserPassword(env, password);
     if (!account) {
       // Keep the request alive so a mistyped password costs a retry, not the
       // whole sign-in; the attempt above still counts towards the lockout.

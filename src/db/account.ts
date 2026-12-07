@@ -245,7 +245,7 @@ export async function cleanupExpiredRefreshTokens(env: Env, now: number): Promis
 export async function cleanupExpiredOAuthReplaySecrets(env: Env, now: number): Promise<number> {
   const response = await env.ALTERAN_DB.prepare(`
     DELETE FROM secret
-    WHERE (key LIKE 'oauth:dpop:jti:%' OR key LIKE 'oauth:client-assertion:jti:%')
+    WHERE (key LIKE 'oauth:dpop:jti:%' OR key LIKE 'oauth:client-assertion:jti:%' OR key LIKE 'oauth:browser-session:%')
       AND CAST(json_extract(value, '$.exp') AS INTEGER) <= ?
   `).bind(now).run();
   return response.meta.changes ?? 0;

@@ -2,12 +2,14 @@ import { describe, it, expect } from "bun:test";
 import { makeEnv } from './helpers/env';
 import { mockClientMetadata } from './helpers/oauth';
 import { loadPar, savePar } from '../src/lib/oauth/store';
-import { updateAccountPassword } from '../src/db/account';
+import { cleanupExpiredOAuthReplaySecrets, updateAccountPassword } from '../src/db/account';
 import { hashPassword } from '../src/lib/password';
 import { GET as consentGet, POST as consentPost } from '../src/pages/oauth/consent';
 
 const clientId = 'https://client.example/metadata';
 const origin = 'https://pds.example';
+// What a browser sends for a top-level page load or form submission.
+const navigation = { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'same-origin' };
 
 async function seedPar(env: any, id: string, overrides: Record<string, unknown> = {}) {
   await savePar(env, id, {
@@ -30,23 +32,31 @@ function requestUriFor(id: string): string {
   return `urn:ietf:params:oauth:request_uri:${id}`;
 }
 
-async function openConsent(env: any, id: string, cookie?: string) {
+async function openConsent(env: any, id: string, cookie?: string, fetchHeaders: Record<string, string> = navigation) {
   const response = await consentGet({
     locals: { env },
     request: new Request(`${origin}/oauth/consent?request_uri=${encodeURIComponent(requestUriFor(id))}`, {
-      headers: cookie ? { cookie } : {},
+      headers: { ...fetchHeaders, ...(cookie ? { cookie } : {}) },
     }),
   } as any);
   const html = await response.text();
   return { response, html, csrf: html.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '' };
 }
 
-async function submitConsent(env: any, id: string, csrf: string, fields: Record<string, string>, cookie?: string) {
+async function submitConsent(
+  env: any,
+  id: string,
+  csrf: string,
+  fields: Record<string, string>,
+  cookie?: string,
+  fetchHeaders: Record<string, string> = navigation,
+) {
   return consentPost({
     locals: { env },
     request: new Request(`${origin}/oauth/consent`, {
       method: 'POST',
       headers: {
+        ...fetchHeaders,
         origin,
         'content-type': 'application/x-www-form-urlencoded',
         ...(cookie ? { cookie } : {}),
@@ -106,6 +116,7 @@ describe('OAuth consent browser session', () => {
       expect(header).toContain('HttpOnly');
       expect(header).toContain('Secure');
       expect(header).toContain('SameSite=Lax');
+      expect(header.toLowerCase()).not.toContain('domain=');
 
       await seedPar(env, 'forgotten');
       const forgotten = await openConsent(env, 'forgotten');
@@ -185,6 +196,68 @@ describe('OAuth consent browser session', () => {
       const right = await submitConsent(env, 'typo', retryCsrf, { decision: 'allow', password: 'pwd' });
       expect(right.status).toBe(302);
       expect(issuedCode(right)?.length ?? 0).toBeGreaterThan(8);
+    } finally {
+      restore();
+    }
+  });
+
+  it('ignores the session for script requests, so same-origin scripts cannot approve', async () => {
+    const restore = mockClientMetadata(clientId);
+    try {
+      const env = await makeEnv();
+      const cookie = await signIn(env);
+      const script = { 'sec-fetch-mode': 'same-origin', 'sec-fetch-dest': 'empty', 'sec-fetch-site': 'same-origin' };
+
+      await seedPar(env, 'scripted');
+      const page = await openConsent(env, 'scripted', cookie, script);
+      expect(page.html).toContain('name="password"');
+      const approved = await submitConsent(env, 'scripted', page.csrf, { decision: 'allow' }, cookie, script);
+      expect(approved.status).toBe(401);
+      expect(approved.headers.get('location')).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+
+  it('asks for the password without a lockout attempt when the session ends mid-page', async () => {
+    const restore = mockClientMetadata(clientId);
+    try {
+      const env = await makeEnv();
+      const cookie = await signIn(env);
+      await seedPar(env, 'lapsed');
+      const page = await openConsent(env, 'lapsed', cookie);
+      expect(page.html).not.toContain('name="password"');
+      await updateAccountPassword(env, 'did:example:test', await hashPassword('pwd'));
+
+      const response = await submitConsent(env, 'lapsed', page.csrf, { decision: 'allow' }, cookie);
+      expect(response.status).toBe(401);
+      const html = await response.text();
+      expect(html).toContain('Enter your password to continue.');
+      expect(html).not.toContain('That password is incorrect.');
+      const attempts = await env.ALTERAN_DB.prepare('SELECT COUNT(*) AS count FROM login_attempts').first();
+      expect(attempts?.count).toBe(0);
+    } finally {
+      restore();
+    }
+  });
+
+  it('deletes the session record on sign-out and sweeps expired ones', async () => {
+    const restore = mockClientMetadata(clientId);
+    try {
+      const env = await makeEnv();
+      const countSessions = async () =>
+        (await env.ALTERAN_DB.prepare("SELECT COUNT(*) AS count FROM secret WHERE key LIKE 'oauth:browser-session:%'").first())?.count;
+
+      const cookie = await signIn(env);
+      expect(await countSessions()).toBe(1);
+      await seedPar(env, 'leaving');
+      const page = await openConsent(env, 'leaving', cookie);
+      await submitConsent(env, 'leaving', page.csrf, { decision: 'sign_out' }, cookie);
+      expect(await countSessions()).toBe(0);
+
+      await signIn(env);
+      await cleanupExpiredOAuthReplaySecrets(env, Math.floor(Date.now() / 1000) + 31 * 24 * 60 * 60);
+      expect(await countSessions()).toBe(0);
     } finally {
       restore();
     }

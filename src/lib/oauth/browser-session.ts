@@ -21,7 +21,8 @@ type BrowserSessionRecord = {
   // A hash of the account's password hash at sign-in: changing the password
   // changes it, which ends every remembered session without a sweep.
   readonly passwordFingerprint: string;
-  readonly expiresAt: number;
+  // Named `exp` so cleanupExpiredOAuthReplaySecrets sweeps expired records.
+  readonly exp: number;
 };
 
 async function sha256Hex(value: string): Promise<string> {
@@ -52,12 +53,13 @@ function parseRecord(raw: string | null): BrowserSessionRecord | null {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== 'object' || parsed === null) return null;
-    const { did, passwordFingerprint, expiresAt } = parsed as Record<string, unknown>;
-    if (typeof did !== 'string' || typeof passwordFingerprint !== 'string' || typeof expiresAt !== 'number') {
+    const { did, passwordFingerprint, exp } = parsed as Record<string, unknown>;
+    if (typeof did !== 'string' || typeof passwordFingerprint !== 'string' || typeof exp !== 'number') {
       return null;
     }
-    return { did, passwordFingerprint, expiresAt };
+    return { did, passwordFingerprint, exp };
   } catch {
+    // An unreadable record is treated as no session: the user signs in again.
     return null;
   }
 }
@@ -70,11 +72,21 @@ async function currentAccount(env: Env): Promise<{ readonly account: SignedInAcc
   return { account: { did: row.did, handle: row.handle }, passwordScrypt: row.passwordScrypt };
 }
 
+// Only a top-level page load may use the remembered session. Browsers set
+// these headers themselves and scripts cannot, so a script running on the same
+// origin cannot fetch the consent page for its CSRF token and approve a
+// client without the password; the page also refuses to be framed.
+function isDocumentNavigation(request: Request): boolean {
+  return request.headers.get('sec-fetch-mode') === 'navigate'
+    && request.headers.get('sec-fetch-dest') === 'document';
+}
+
 export async function readBrowserSession(env: Env, request: Request): Promise<SignedInAccount | null> {
+  if (!isDocumentNavigation(request)) return null;
   const token = sessionTokenFromRequest(request);
   if (!token) return null;
   const record = parseRecord(await getSecret(env, KEY_PREFIX + (await sha256Hex(token))));
-  if (!record || record.expiresAt <= Math.floor(Date.now() / 1000)) return null;
+  if (!record || record.exp <= Math.floor(Date.now() / 1000)) return null;
   const current = await currentAccount(env);
   if (!current || current.account.did !== record.did) return null;
   if ((await sha256Hex(current.passwordScrypt)) !== record.passwordFingerprint) return null;
@@ -89,7 +101,7 @@ export async function startBrowserSession(env: Env): Promise<string | null> {
   const record: BrowserSessionRecord = {
     did: current.account.did,
     passwordFingerprint: await sha256Hex(current.passwordScrypt),
-    expiresAt: Math.floor(Date.now() / 1000) + LIFETIME_SECONDS,
+    exp: Math.floor(Date.now() / 1000) + LIFETIME_SECONDS,
   };
   await setSecret(env, KEY_PREFIX + (await sha256Hex(token)), JSON.stringify(record));
   return `${COOKIE_NAME}=${token}; Path=/; Max-Age=${LIFETIME_SECONDS}; HttpOnly; Secure; SameSite=Lax`;
@@ -98,6 +110,10 @@ export async function startBrowserSession(env: Env): Promise<string | null> {
 /** Forgets this browser and returns the Set-Cookie header value that clears it. */
 export async function endBrowserSession(env: Env, request: Request): Promise<string> {
   const token = sessionTokenFromRequest(request);
-  if (token) await setSecret(env, KEY_PREFIX + (await sha256Hex(token)), JSON.stringify({}));
+  if (token) {
+    await env.ALTERAN_DB.prepare('DELETE FROM secret WHERE key = ?')
+      .bind(KEY_PREFIX + (await sha256Hex(token)))
+      .run();
+  }
   return `${COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
 }
