@@ -98,14 +98,15 @@ export async function checkRate(
          SET count = count + ?
          WHERE bucket = ? AND key = ? AND window_start = ? AND count + ? <= ?`,
       ).bind(cost, bucket, rateLimitKey, windowStart, cost, limit),
-      environment.ALTERAN_DB.prepare(
-        'SELECT count FROM rate_limit WHERE bucket = ? AND key = ? AND window_start = ?',
-      ).bind(bucket, rateLimitKey, windowStart),
     ]);
     if (changedRows(results[1]) !== 1) {
+      // Only rejected requests pay for this read; admitted ones stay at one batch.
+      const consumed = await environment.ALTERAN_DB.prepare(
+        'SELECT count FROM rate_limit WHERE bucket = ? AND key = ? AND window_start = ?',
+      ).bind(bucket, rateLimitKey, windowStart).first<{ count: number }>();
       return rateLimited(bucket, {
         limit,
-        remaining: Math.max(0, limit - consumedCount(results[2])),
+        remaining: Math.max(0, limit - (consumed?.count ?? limit)),
         windowEndMilliseconds: windowStart + WINDOW_MILLISECONDS,
         now,
       });
@@ -141,12 +142,6 @@ function changedRows(result: unknown): number {
   const meta = (result as { meta?: Record<string, unknown> } | undefined)?.meta;
   const changes = meta?.changes ?? meta?.rows_written ?? meta?.rowsWritten;
   return typeof changes === 'number' ? changes : 0;
-}
-
-function consumedCount(result: unknown): number {
-  const rows = (result as { results?: readonly { count?: unknown }[] } | undefined)?.results;
-  const count = rows?.[0]?.count;
-  return typeof count === 'number' ? count : 0;
 }
 
 function rateLimitResponseHeaders(bucket: RateLimitBucket): Record<string, string> {
