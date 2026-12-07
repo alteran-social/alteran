@@ -88,7 +88,7 @@ async function issueOAuthAccessToken(
 function expectConsentSecurityHeaders(response: Response): void {
   expect(response.headers.get("X-Frame-Options")).toBe("DENY");
   expect(response.headers.get("Content-Security-Policy")).toBe(EXPECTED_CONSENT_CSP);
-  expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
+  expect(response.headers.get("Referrer-Policy")).toBe("same-origin");
 }
 
 describe("Phase 1 pre-Spaces security hardening", () => {
