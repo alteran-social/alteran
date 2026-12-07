@@ -26,6 +26,13 @@ export type PdsFetchHandler = (
  */
 export function createPdsFetchHandler(): PdsFetchHandler {
   return async function fetch(request: WorkersRequest, env: Env, ctx: ExecutionContext) {
+    // @astrojs/cloudflare drives build-time prerendering through these
+    // endpoints. The build has no Secrets Store values or PDS state, so hand
+    // them straight to the adapter instead of bootstrapping the PDS.
+    if (isAstroPrerenderRequest(request.url)) {
+      return (await handle(request as any, env as any, ctx as any)) as unknown as WorkersResponse;
+    }
+
     // Resolve any Secret Store bindings to strings so downstream code can
     // treat secrets uniformly regardless of source (Secret or Secret Store).
     const resolvedEnv = await resolveEnvSecrets(env);
@@ -150,6 +157,16 @@ export function createPdsFetchHandler(): PdsFetchHandler {
     );
     return response as unknown as WorkersResponse;
   };
+}
+
+const ASTRO_PRERENDER_PATHS: ReadonlySet<string> = new Set([
+  '/__astro_static_paths',
+  '/__astro_prerender',
+  '/__astro_static_images',
+]);
+
+function isAstroPrerenderRequest(requestUrl: string): boolean {
+  return ASTRO_PRERENDER_PATHS.has(new URL(requestUrl).pathname);
 }
 
 export { onRequest } from '../middleware';
