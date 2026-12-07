@@ -766,18 +766,20 @@ All write endpoints are rate-limited per IP address.
 - Write operations: 60 requests/minute
 - Blob uploads: 30 requests/minute
 
-**Rate Limit Headers**:
+**Rate Limit Headers** (on every 429, matching the reference PDS):
 ```
-X-RateLimit-Limit: 60
-X-RateLimit-Remaining: 45
-X-RateLimit-Reset: 1696291200
+RateLimit-Limit: 60
+RateLimit-Remaining: 0
+RateLimit-Reset: 1696291200
+RateLimit-Policy: 60;w=60
+Retry-After: 30
 ```
 
 **Rate Limit Exceeded Response** (429):
 ```json
 {
   "error": "RateLimitExceeded",
-  "message": "Too many requests. Try again in 30 seconds."
+  "message": "Rate limit exceeded"
 }
 ```
 

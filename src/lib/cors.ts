@@ -24,6 +24,11 @@ const AUTO_EXPOSED_RESPONSE_HEADERS: readonly (readonly [string, string])[] = [
   ['Atproto-Space-Record', 'atproto-space-record'],
   ['Signature-Input', 'signature-input'],
   ['Signature', 'signature'],
+  ['RateLimit-Limit', 'RateLimit-Limit'],
+  ['RateLimit-Remaining', 'RateLimit-Remaining'],
+  ['RateLimit-Reset', 'RateLimit-Reset'],
+  ['RateLimit-Policy', 'RateLimit-Policy'],
+  ['Retry-After', 'Retry-After'],
 ] as const;
 
 // Response.redirect() (and a few other constructors) returns a Response whose
